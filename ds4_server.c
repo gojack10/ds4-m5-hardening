@@ -4131,12 +4131,11 @@ static bool anthropic_validate_tool_results(server *s, const chat_msgs *msgs,
 /* Prepare the structured-message live-tool fast path.
  *
  * OpenAI Chat Completions and Anthropic Messages replay the assistant call plus
- * tool result as structured JSON. Keep the fork's OpenAI fast path for GLM;
- * other model families retain upstream's Anthropic-only path. */
+ * tool result as structured JSON. Call IDs bind the sampled frontier for every
+ * model family; the existing renderer supplies the model-specific suffix. */
 static void message_prepare_live_continuation(server *s, request *r,
                                               const chat_msgs *msgs) {
-    if (!r || (r->api != API_ANTHROPIC &&
-               !(r->api == API_OPENAI && r->model_syntax == SERVER_MODEL_SYNTAX_GLM)) ||
+    if (!r || (r->api != API_ANTHROPIC && r->api != API_OPENAI) ||
         !msgs || msgs->len == 0) return;
 
     int tail_end = msgs->len;
@@ -11022,7 +11021,8 @@ static bool anthropic_live_has_call_id(server *s, const char *id) {
 
 static stop_list live_tool_call_order(server *s, api_style api, const stop_list *ids) {
     stop_list order = {0};
-    if (!s || !ids || !ids->len || (api != API_RESPONSES && api != API_ANTHROPIC)) return order;
+    if (!s || !ids || !ids->len ||
+        (api != API_RESPONSES && api != API_ANTHROPIC && api != API_OPENAI)) return order;
     pthread_mutex_lock(&s->tool_mu);
     for (int i = 0; i < s->slot_count; i++) {
         const live_tool_state *live = api == API_RESPONSES ?
@@ -20635,12 +20635,28 @@ static void test_anthropic_live_tail_renders_tool_results_only(void) {
     request_free(&r);
 }
 
-static void test_openai_chat_live_tail_renders_glm_tool_result_only(void) {
-    request r;
-    request_init(&r, REQ_CHAT, 128);
-    r.api = API_OPENAI;
-    r.model_syntax = SERVER_MODEL_SYNTAX_GLM;
-    r.think_mode = DS4_THINK_HIGH;
+static void test_openai_chat_live_tail_is_model_agnostic(void) {
+    const struct {
+        server_model_syntax syntax;
+        const char *suffix;
+    } cases[] = {
+        {SERVER_MODEL_SYNTAX_GLM,
+         "<|observation|><tool_response>file contents</tool_response><|assistant|><think>"},
+        {SERVER_MODEL_SYNTAX_DEEPSEEK,
+         "<｜end▁of▁sentence｜><｜User｜><tool_result>file contents</tool_result><｜Assistant｜><think>"},
+        {SERVER_MODEL_SYNTAX_DEEPSEEK41,
+         "<｜end▁of▁sentence｜><｜User｜><tool_result>file contents</tool_result><｜Assistant｜><think>"},
+        {SERVER_MODEL_SYNTAX_QWEN,
+         "<|im_end|>\n<|im_start|>user\n<tool_response>\nfile contents\n</tool_response>"
+         "<|im_end|>\n<|im_start|>assistant\n<think>\n"},
+    };
+    server s = {0};
+    server_slot slot;
+    test_server_bind_slot(&s, &slot);
+    pthread_mutex_init(&s.tool_mu, NULL);
+    slot.anthropic_live.valid = true;
+    slot.anthropic_live.live_tokens = 270663;
+    id_list_push_unique(&slot.anthropic_live.call_ids, "call_live");
 
     chat_msgs msgs = {0};
     chat_msg assistant = {0};
@@ -20658,19 +20674,35 @@ static void test_openai_chat_live_tail_renders_glm_tool_result_only(void) {
     chat_msg_add_tool_call_id(&tool, "call_live");
     chat_msgs_push(&msgs, tool);
 
-    message_prepare_live_continuation(NULL, &r, &msgs);
-    TEST_ASSERT(r.anthropic_live_call_ids.len == 1);
-    TEST_ASSERT(!strcmp(r.anthropic_live_call_ids.v[0], "call_live"));
-    TEST_ASSERT(r.anthropic_live_suffix_text != NULL);
-    TEST_ASSERT(!strncmp(r.anthropic_live_suffix_text,
-                         "<|observation|><tool_response>",
-                         strlen("<|observation|><tool_response>")));
-    TEST_ASSERT(strstr(r.anthropic_live_suffix_text,
-                       "file contents</tool_response><|assistant|><think>") != NULL);
-    TEST_ASSERT(strstr(r.anthropic_live_suffix_text, "read") == NULL);
-
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        request r;
+        request_init(&r, REQ_CHAT, 128);
+        r.api = API_OPENAI;
+        r.model_syntax = cases[i].syntax;
+        r.think_mode = DS4_THINK_HIGH;
+        message_prepare_live_continuation(&s, &r, &msgs);
+        TEST_ASSERT(r.anthropic_live_call_ids.len == 1 &&
+                    !strcmp(r.anthropic_live_call_ids.v[0], "call_live"));
+        /* Only the result and next assistant prefix: never replay the call. */
+        TEST_ASSERT(r.anthropic_live_suffix_text &&
+                    !strcmp(r.anthropic_live_suffix_text, cases[i].suffix));
+        TEST_ASSERT(anthropic_live_matches_request(&s, &slot,
+                        &r.anthropic_live_call_ids, 270663));
+        TEST_ASSERT(!anthropic_live_matches_request(&s, &slot,
+                        &r.anthropic_live_call_ids, 270664));
+        slot.anthropic_live.valid = false;
+        TEST_ASSERT(!anthropic_live_matches_request(&s, &slot,
+                        &r.anthropic_live_call_ids, 270663));
+        slot.anthropic_live.valid = true;
+        stop_list_clear(&r.anthropic_live_call_ids);
+        id_list_push_unique(&r.anthropic_live_call_ids, "call_stale");
+        TEST_ASSERT(!anthropic_live_matches_request(&s, &slot,
+                        &r.anthropic_live_call_ids, 270663));
+        request_free(&r);
+    }
     chat_msgs_free(&msgs);
-    request_free(&r);
+    live_tool_state_free(&slot.anthropic_live);
+    pthread_mutex_destroy(&s.tool_mu);
 }
 
 static void test_anthropic_tool_result_id_validation(void) {
@@ -23946,13 +23978,16 @@ static void test_deepseek41_live_result_order(void) {
     server_slot slot;
     test_server_bind_slot(&s, &slot);
     pthread_mutex_init(&s.tool_mu, NULL);
-    for (int anthropic = 0; anthropic < 2; anthropic++) {
+    const api_style apis[] = {API_RESPONSES, API_ANTHROPIC, API_OPENAI};
+    for (size_t i = 0; i < sizeof(apis) / sizeof(apis[0]); i++) {
         request r;
         request_init(&r, REQ_CHAT, 128);
         r.model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK41;
-        r.api = anthropic ? API_ANTHROPIC : API_RESPONSES;
+        r.api = apis[i];
         r.think_mode = DS4_THINK_HIGH;
-        live_tool_state *live = anthropic ? &slot.anthropic_live : &slot.responses_live;
+        const bool anthropic = r.api == API_ANTHROPIC;
+        live_tool_state *live = r.api == API_RESPONSES ?
+            &slot.responses_live : &slot.anthropic_live;
         live->valid = true;
         id_list_push_unique(&live->call_ids, "a");
         id_list_push_unique(&live->call_ids, "b");
@@ -23964,9 +23999,10 @@ static void test_deepseek41_live_result_order(void) {
             "{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"FIRST\"}]";
         chat_msgs msgs = {0};
         TEST_ASSERT(anthropic ? parse_anthropic_messages(&json, &msgs) : parse_messages(&json, &msgs));
-        if (anthropic) message_prepare_live_continuation(&s, &r, &msgs);
-        else responses_prepare_live_continuation(&s, &r, &msgs);
-        const char *tail = anthropic ? r.anthropic_live_suffix_text : r.responses_live_suffix_text;
+        if (r.api == API_RESPONSES) responses_prepare_live_continuation(&s, &r, &msgs);
+        else message_prepare_live_continuation(&s, &r, &msgs);
+        const char *tail = r.api == API_RESPONSES ?
+            r.responses_live_suffix_text : r.anthropic_live_suffix_text;
         TEST_ASSERT(tail && !strcmp(tail,
             "<｜end▁of▁sentence｜><｜User｜><tool_result>FIRST</tool_result>\n\n"
             "<tool_result>SECOND</tool_result><｜Assistant｜><think>"));
@@ -24077,7 +24113,7 @@ static void ds4_server_unit_tests_run(void) {
     test_tool_memory_replays_sampled_dsml();
     test_anthropic_tool_memory_replays_sampled_dsml();
     test_anthropic_live_tail_renders_tool_results_only();
-    test_openai_chat_live_tail_renders_glm_tool_result_only();
+    test_openai_chat_live_tail_is_model_agnostic();
     test_anthropic_tool_result_id_validation();
     test_anthropic_full_replay_allows_unknown_live_id();
     test_anthropic_tool_use_parses_before_role();
