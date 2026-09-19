@@ -158,6 +158,29 @@ static void test_rows(void) {
         }
         assert(batch[count * WIDTH] == 123456.0f);
     }
+    /* Decode-sized reads preserve order, duplicate IDs and both output guards
+     * across repeated calls. One-row reads above are the independent oracle. */
+    float decode[WIDTH + 2];
+    uint32_t decode_ids[DS4_ENGRAM_COLS];
+    for (size_t round = 0; round < 16; round++) {
+        for (size_t j = 0; j < DS4_ENGRAM_COLS; j++)
+            decode_ids[j] = (j * 11 + round) % 3;
+        decode[0] = decode[WIDTH + 1] = 123456.0f;
+        assert(ds4_engram_read(&t, decode_ids, DS4_ENGRAM_COLS, decode + 1));
+        for (size_t j = 0; j < DS4_ENGRAM_COLS; j++)
+            assert(!memcmp(decode + 1 + j * DS4_ENGRAM_DIM,
+                           expected[decode_ids[j]], sizeof(expected[0])));
+        assert(decode[0] == 123456.0f && decode[WIDTH + 1] == 123456.0f);
+    }
+    decode_ids[DS4_ENGRAM_COLS - 1] = 3;
+    float before[WIDTH + 2];
+    memcpy(before, decode, sizeof(decode));
+    assert(!ds4_engram_read(&t, decode_ids, DS4_ENGRAM_COLS, decode + 1) && errno == EINVAL);
+    assert(!memcmp(before, decode, sizeof(decode))); /* Validate before dispatch. */
+    assert(!ds4_engram_read(NULL, decode_ids, DS4_ENGRAM_COLS, decode + 1) && errno == EINVAL);
+    assert(!ds4_engram_read(&t, NULL, DS4_ENGRAM_COLS, decode + 1) && errno == EINVAL);
+    assert(!ds4_engram_read(&t, decode_ids, DS4_ENGRAM_COLS, NULL) && errno == EINVAL);
+    assert(!ds4_engram_read(&t, decode_ids, SIZE_MAX, decode + 1) && errno == EINVAL);
     assert(ds4_engram_read_batch(&t, NULL, 0, 0, NULL));
     assert(!ds4_engram_read_batch(&t, batch_ids, 1, 23, batch) && errno == EINVAL);
     assert(!ds4_engram_read_batch(&t, batch_ids, 2, SIZE_MAX, batch) && errno == EINVAL);
@@ -177,6 +200,21 @@ static void test_rows(void) {
     assert(!ds4_engram_read(&t, &bad, 1, out) && errno == EDOM);
     assert(!ds4_engram_read_batch(&t, batch_ids, 1, STRIDE, batch) && errno == EDOM);
     assert(!ds4_engram_read_batch(&t, batch_ids, 31, STRIDE, batch) && errno == EDOM);
+    for (size_t part = 0; part < 4; part++) {
+        for (size_t j = 0; j < DS4_ENGRAM_COLS; j++) decode_ids[j] = 2;
+        decode_ids[part * (DS4_ENGRAM_COLS / 4)] = 0;
+        for (size_t j = 0; j < WIDTH; j++) batch[j] = 123456.0f;
+        assert(!ds4_engram_read(&t, decode_ids, DS4_ENGRAM_COLS, batch) && errno == EDOM);
+#ifdef __APPLE__
+        if (getenv("DS4_ENGRAM_PARALLEL_DECODE")) {
+            /* Even when one reader fails, every other reader has joined.
+             * This also proves the parallel branch actually ran. */
+            for (size_t j = 0; j < DS4_ENGRAM_COLS; j++)
+                if (j / (DS4_ENGRAM_COLS / 4) != part)
+                    assert(!memcmp(batch + j * DS4_ENGRAM_DIM, expected[2], sizeof(expected[2])));
+        }
+#endif
+    }
     assert(pwrite(fd, raw, sizeof(raw), offset) == sizeof(raw));
     nan = 255;
     assert(pwrite(fd, &nan, 1, offset + 256) == 1);
@@ -186,10 +224,30 @@ static void test_rows(void) {
     assert(!ds4_engram_read(&t, &bad, 1, out) && errno == EIO);
     assert(!ds4_engram_read_batch(&t, batch_ids, 1, STRIDE, batch) && errno == EIO);
     assert(!ds4_engram_read_batch(&t, batch_ids, 31, STRIDE, batch) && errno == EIO);
+    assert(!ds4_engram_read(&t, batch_ids, DS4_ENGRAM_COLS, batch) && errno == EIO);
+    /* Multiple worker errors must select the first input partition's errno,
+     * not whichever worker finished first. Row 0 is EDOM; row 2 is now EIO. */
+    assert(pwrite(fd, raw[0], sizeof(raw[0]), offset) == sizeof(raw[0]));
+    nan = 127;
+    assert(pwrite(fd, &nan, 1, offset) == 1);
+    for (size_t round = 0; round < 16; round++) {
+        for (size_t j = 0; j < DS4_ENGRAM_COLS; j++) decode_ids[j] = 0;
+        decode_ids[DS4_ENGRAM_COLS - 1] = 2;
+        assert(!ds4_engram_read(&t, decode_ids, DS4_ENGRAM_COLS, batch) && errno == EDOM);
+        decode_ids[0] = 2;
+        assert(!ds4_engram_read(&t, decode_ids, DS4_ENGRAM_COLS, batch) && errno == EIO);
+    }
+    /* A failed read retains no workers or state: repair, read, then close. */
+    assert(pwrite(fd, raw, sizeof(raw), offset) == sizeof(raw));
+    assert(ds4_engram_read(&t, batch_ids, DS4_ENGRAM_COLS, batch));
+    for (size_t j = 0; j < DS4_ENGRAM_COLS; j++)
+        assert(!memcmp(batch + j * DS4_ENGRAM_DIM, expected[batch_ids[j]], sizeof(expected[0])));
     free(batch_ids);
     free(batch);
     ds4_engram_table_close(&t);
     ds4_engram_table_close(&t);
+    assert(!ds4_engram_read(&t, rows, 4, out) && errno == EINVAL);
+    assert(ftruncate(fd, offset + 260) == 0);
     assert(!ds4_engram_table_open(&t, path, offset, 1));
     assert(!ds4_engram_table_open(&t, path, UINT64_MAX - 1, 3));
     assert(!ds4_engram_table_open(&t, path, offset, 0));
@@ -234,6 +292,14 @@ static void test_all_scaled_values(void) {
 
 int main(void) {
     test_hash();
+    assert(unsetenv("DS4_ENGRAM_PARALLEL_DECODE") == 0);
+    test_rows();
+    assert(setenv("DS4_ENGRAM_PARALLEL_DECODE", "1", 1) == 0);
+    test_rows();
+    /* Like upstream, presence enables: even "0" is on; unset to disable. */
+    assert(setenv("DS4_ENGRAM_PARALLEL_DECODE", "0", 1) == 0);
+    test_rows();
+    assert(unsetenv("DS4_ENGRAM_PARALLEL_DECODE") == 0);
     test_rows();
     test_all_scaled_values();
     puts("Engram hashes, history and bounded disk rows: PASS");
