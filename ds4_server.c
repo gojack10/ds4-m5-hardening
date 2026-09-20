@@ -833,6 +833,10 @@ typedef struct {
     ds4_think_mode think_mode;
     bool has_tools;
     bool prompt_preserves_reasoning;
+    /* Pi asks for live answer streaming; the proxy sets X-Pi-Live-Answer for Pi
+     * requests. It relaxes the second-reasoning hold so a plain answer streams
+     * per token instead of being flushed whole at the end. */
+    bool live_answer;
     /* For /v1/responses: emit reasoning_summary_* events / fields only when the
      * client opted in via reasoning.summary. Other APIs leave this false; the
      * field is ignored on those code paths. */
@@ -7538,7 +7542,7 @@ static void openai_stream_start(const request *r, openai_stream *st) {
     st->active = true;
     st->mode = ds4_think_mode_enabled(r->think_mode) ? OPENAI_STREAM_THINKING : OPENAI_STREAM_TEXT;
     st->guard_second_reasoning =
-        ds4_think_mode_enabled(r->think_mode) && r->has_tools;
+        ds4_think_mode_enabled(r->think_mode) && r->has_tools && !r->live_answer;
 }
 
 static void openai_tool_stream_free(openai_tool_stream *ts) {
@@ -9547,7 +9551,7 @@ static bool anthropic_sse_start_live(int fd, const request *r, const char *id,
     st->active = ok;
     st->mode = ds4_think_mode_enabled(r->think_mode) ? ANTH_STREAM_THINKING : ANTH_STREAM_TEXT;
     st->guard_second_reasoning =
-        ds4_think_mode_enabled(r->think_mode) && r->has_tools;
+        ds4_think_mode_enabled(r->think_mode) && r->has_tools && !r->live_answer;
     return ok;
 }
 
@@ -15993,6 +15997,7 @@ typedef struct {
     char path[256];
     char request_id[128];
     char origin[64];
+    bool live_answer;
     char *body;
     size_t body_len;
 } http_request;
@@ -16087,6 +16092,13 @@ static bool read_http_request(int fd, http_request *r) {
                       r->request_id, sizeof(r->request_id));
     http_header_value(b.ptr, (size_t)hend, "X-Pi-Origin",
                       r->origin, sizeof(r->origin));
+    {
+        char live[8];
+        live[0] = '\0';
+        http_header_value(b.ptr, (size_t)hend, "X-Pi-Live-Answer",
+                          live, sizeof(live));
+        r->live_answer = live[0] == '1';
+    }
     long clen = content_length(b.ptr, (size_t)hend);
     if (clen < 0 || (size_t)clen > max_body) goto fail;
     while (b.len < (size_t)hend + (size_t)clen) {
@@ -16436,6 +16448,7 @@ static void *client_main(void *arg) {
         if (ok) {
             snprintf(req.request_id, sizeof(req.request_id), "%s", hr.request_id);
             snprintf(req.origin, sizeof(req.origin), "%s", hr.origin);
+            req.live_answer = hr.live_answer;
         }
     } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/responses")) {
         ok = parse_responses_request(s->engine, s, hr.body, s->default_tokens,
