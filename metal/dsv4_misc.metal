@@ -7526,11 +7526,16 @@ kernel void kernel_dsv41_indexer_scores_decode(
         if ((lane & 3u) == 0u && r >= row && r < row_end)
             dst[r] = r < visible ? acc : -INFINITY;
         simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // Independently defined residual-mean intervention, not publisher GLP semantics.
 // Capture mean(x[0:4]) before removing the same directional component from
 // every stream. Stream differences therefore survive the intervention.
 struct ds41_residual_args {
     uint32_t width, rows, layer, n_threads, capture_row;
+    float scale;
+};
 kernel void kernel_ds41_residual_mean_equal(
         constant ds41_residual_args &a,
         device float *x,
@@ -7547,10 +7552,13 @@ kernel void kernel_ds41_residual_mean_equal(
                       (xr[2*a.width+j] + xr[3*a.width+j])) * 0.25f;
         if (row == a.capture_row) capture[j] = mean;
         if (a.scale != 0) dot += mean * d[j];
+    }
     scratch[tid] = dot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint step = a.n_threads >> 1; step; step >>= 1) {
         if (tid < step) scratch[tid] += scratch[tid+step];
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     // Skip all stores at zero strength: even signed zeros remain unchanged.
     if (a.scale != 0) {
         float coefficient = a.scale * scratch[0];

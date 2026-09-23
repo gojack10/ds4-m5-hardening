@@ -1162,6 +1162,14 @@ tests/test_v41_cli: tests/test_v41_cli.c ds4_cli.c ds4_v41_intervention.h ds4_he
 test-v41-cli: tests/test_v41_cli
 	./tests/test_v41_cli
 
+.PHONY: test-v41-model-cache test-v41-hook-placement
+test-v41-model-cache:
+	$(CC) $(CFLAGS) -o /tmp/ds41-model-cache-test tests/test_v41_model_cache.c
+	/tmp/ds41-model-cache-test
+
+test-v41-hook-placement:
+	uv run python tests/test_v41_hook_placement.py
+
 .PHONY: test-v41-model-hash
 test-v41-model-hash:
 	$(CC) $(CFLAGS) -o /tmp/ds41-model-hash-test tests/test_v41_model_hash.c

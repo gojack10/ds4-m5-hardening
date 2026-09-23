@@ -40959,10 +40959,17 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
          (!ds41_bf16(g->heads, heads * DS4_N_HEAD_DIM) ||
           !ds41_rope(g->heads, heads, DS4_N_HEAD_DIM, il, pos, true)))) return false;
     if (projected) return true;
-    return ds41_attention_output(g, m, l, fused) &&
+    /* Writer capture/projection consumes F32, before the release BF16 boundary.
+     * Keep the other attention fusions; only defer this output store's rounding
+     * when a writer intervention is configured (including capture at alpha 0).
+     * ponytail: defer for all writer layers; specialize by mask only if the
+     * extra rounding dispatches outside the edited layers become material. */
+    const bool round_output = fused &&
+        !(g->intervention && g->intervention->site == DS41_SITE_WRITER);
+    return ds41_attention_output(g, m, l, round_output) &&
            ds41_sum_partial(g, g->block, il, DS4_TP_GATE_ATTN) &&
            ds41_writer_hook(g, g->block, il, g->pos, 1) &&
-           (fused || ds41_bf16(g->block, DS4_N_EMBD));
+           (round_output || ds41_bf16(g->block, DS4_N_EMBD));
 }
 
 static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
@@ -74329,7 +74336,17 @@ int ds4_session_distributed_route_ready(ds4_session *s, char *err, size_t errlen
 
 int ds4_engine_model_sha256(ds4_engine *e, unsigned char digest[32]) {
     if (!e) { if (digest) memset(digest, 0, 32); return 1; }
-    return ds4_model_fd_sha256(e->model.fd, e->model.file_size, digest);
+    const char *directory = NULL;
+#if defined(__APPLE__)
+    char cache[4096];
+    const char *home = getenv("HOME");
+    if (home && *home && snprintf(cache, sizeof(cache), "%s/Library/Caches/ds4-model-hashes", home) < (int)sizeof(cache))
+        directory = cache;
+#endif
+    int hit = 0;
+    int rc = ds4_model_fd_sha256_cached(e->model.fd, e->model.file_size, digest, directory, &hit);
+    if (!rc) fprintf(stderr, "ds4: model SHA256 %s\n", hit ? "reused unchanged-file cache" : "fully hashed (cache miss)");
+    return rc;
 }
 
 /* The caller verifies the full model digest before supplying it here. This

@@ -16641,7 +16641,7 @@ static int server_verify_v41(server_config *cfg, ds4_engine *engine) {
         fprintf(stderr, "ds4-server: --dir-steering-strength requires a V4.1 model\n");
         return 2;
     }
-    fprintf(stderr, "ds4-server: verifying full deployment model SHA256 once...\n");
+    fprintf(stderr, "ds4-server: verifying deployment model SHA256 (unchanged-file cache eligible)...\n");
     if (ds4_engine_model_sha256(engine, cfg->v41_digest) != 0) {
         fprintf(stderr, "ds4-server: could not verify deployment model SHA256\n");
         return 2;

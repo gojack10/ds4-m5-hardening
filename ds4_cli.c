@@ -2431,7 +2431,7 @@ int main(int argc, char **argv) {
             ds4_engine_close(engine);
             return 2;
         }
-        fprintf(stderr, "ds4: verifying full deployment model SHA256 once...\n");
+        fprintf(stderr, "ds4: verifying deployment model SHA256 (unchanged-file cache eligible)...\n");
         if (ds4_engine_model_sha256(engine, cfg.v41_digest) != 0) {
             fprintf(stderr, "ds4: could not verify deployment model SHA256\n");
             ds4_engine_close(engine);

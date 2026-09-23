@@ -403,8 +403,10 @@ int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *tp, char *err, size_t errle
  * already be closed. Also called by ds4_engine_close(). */
 void ds4_engine_tp_unbind(ds4_engine *e);
 
-/* Hash the opened deployment file with bounded memory. Available on macOS;
- * returns nonzero on unsupported platforms, I/O failure or file mutation. */
+/* Hash the opened immutable deployment file with bounded memory, reusing a
+ * private identity/size/mtime/ctime cache in ~/Library/Caches/ds4-model-hashes.
+ * The adapter digest comparison is still required on every call. Available on
+ * macOS; returns nonzero on unsupported platforms, I/O failure or mutation. */
 int ds4_engine_model_sha256(ds4_engine *e, unsigned char digest[32]);
 
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size);

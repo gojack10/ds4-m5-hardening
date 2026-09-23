@@ -1,12 +1,12 @@
 /* Exercise real CLI parsing and the shared session factory without a model. */
-#define DS4_SERVER_TEST
-#define DS4_SERVER_TEST_NO_MAIN
+#define main ds4_server_main
 #define ds4_engine_model_sha256 fixture_hash
 #define ds4_engine_is_deepseek41 fixture_is_v41
 #define ds4_session_create fixture_create
 #define ds4_session_free fixture_free
 #define ds4_session_v41_configure fixture_configure
 #include "../ds4_server.c"
+#undef main
 
 #include <assert.h>
 #include <sys/wait.h>

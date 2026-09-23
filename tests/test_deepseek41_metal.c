@@ -531,6 +531,7 @@ static int check_attn_fuse(void) {
         {DS4_V41_WEIGHT_Q8_0, D, LQ, 0, 0},   /* attn_q_a */
         {DS4_V41_WEIGHT_Q8_0, D, HD, 0, 0},   /* attn_kv */
         {DS4_V41_WEIGHT_Q8_0, LQ, QD, 0, 0},  /* attn_q_b */
+        {DS4_V41_WEIGHT_Q8_0, 8192, D, 0, 0}, /* attn_output_b: writer boundary */
         {DS4_V41_WEIGHT_F16, D, HD, 0, 0},    /* attn_compressor_kv: the nr0 = 4 dispatch */
         {DS4_V41_WEIGHT_F16, HD, 128, 0, 0},  /* indexer_attn_k */
         {DS4_V41_WEIGHT_F16, LQ, IDX, 0, 0},  /* indexer_attn_q_b */
@@ -558,7 +559,7 @@ static int check_attn_fuse(void) {
     for (int i = 0; i < D; i++) onorm[i] = 1.0f + random_value() / 8;
     CHECK(ds4_gpu_set_model_map(model, mapped));
 
-    ds4_gpu_tensor *xin[2] = {upload(NULL, D * 4), upload(NULL, LQ * 4)};   /* D-wide and LQ/HD-wide inputs */
+    ds4_gpu_tensor *xin[2] = {upload(NULL, 8192 * 4), upload(NULL, LQ * 4)};   /* Up to output-projection width, and LQ/HD-wide inputs */
     ds4_gpu_tensor *out[2] = {upload(NULL, QD * 4), upload(NULL, QD * 4)};
     ds4_gpu_tensor *qr[2] = {upload(NULL, LQ * 4), upload(NULL, LQ * 4)};
     ds4_gpu_tensor *kv[2] = {upload(NULL, HD * 4), upload(NULL, HD * 4)};
@@ -571,10 +572,10 @@ static int check_attn_fuse(void) {
     for (int i = 0; i < 2; i++) CHECK(out[i] && qr[i] && kv[i] && window[i] && heads[i] && x[i] && norm[i]);
     float *xd = ds4_gpu_tensor_contents(xin[0]), *xl = ds4_gpu_tensor_contents(xin[1]);
     for (int round = 0; round < 4; round++) {
-        for (int i = 0; i < D; i++) xd[i] = bf16(random_value());
+        for (int i = 0; i < 8192; i++) xd[i] = bf16(random_value());
         for (int i = 0; i < LQ; i++) xl[i] = bf16(random_value());
         for (int i = 0; i < nw; i++) {
-            const ds4_gpu_tensor *in = w[i].in == D ? xin[0] : xin[1];
+            const ds4_gpu_tensor *in = w[i].in > LQ ? xin[0] : xin[1];
             CHECK(ds4_gpu_begin_commands());
             if (w[i].type == DS4_V41_WEIGHT_Q8_0) CHECK(ds4_gpu_matmul_q8_0_tensor(out[0], model, mapped, w[i].off, w[i].in, w[i].out, in, 1));
             else CHECK(ds4_gpu_matmul_f16_tensor(out[0], model, mapped, w[i].off, w[i].in, w[i].out, in, 1));
@@ -634,7 +635,7 @@ static int check_attn_fuse(void) {
         CHECK(!memcmp(ds4_gpu_tensor_contents(x[0]), ds4_gpu_tensor_contents(x[1]), D * 4));
         CHECK(!memcmp(ds4_gpu_tensor_contents(norm[0]), ds4_gpu_tensor_contents(norm[1]), D * 4));
     }
-    fprintf(stderr, "attention fuse: matvec bf16 (6 shapes), qkv norm + KV tail, bf16 + rope, logits collapse: byte-identical\n");
+    fprintf(stderr, "attention fuse: matvec bf16 (7 shapes), qkv norm + KV tail, bf16 + rope, logits collapse: byte-identical\n");
     for (int i = 0; i < 2; i++) {
         ds4_gpu_tensor_free(xin[i]); ds4_gpu_tensor_free(out[i]); ds4_gpu_tensor_free(qr[i]); ds4_gpu_tensor_free(kv[i]);
         ds4_gpu_tensor_free(window[i]); ds4_gpu_tensor_free(heads[i]); ds4_gpu_tensor_free(x[i]); ds4_gpu_tensor_free(norm[i]);
