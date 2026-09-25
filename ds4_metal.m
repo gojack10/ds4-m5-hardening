@@ -59,6 +59,48 @@ static id<MTLComputeCommandEncoder> g_batch_enc;
 static BOOL g_batch_encoder_concurrent;
 static BOOL g_batch_has_work;
 
+/* ponytail: process-wide opt-in gate; serialize every commit, not HTTP handlers.
+ * Keep each buffer until its own successful completion: no tail-order assumption. */
+static pthread_mutex_t g_freeze_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_freeze_cv = PTHREAD_COND_INITIALIZER;
+static NSMutableArray<id<MTLCommandBuffer>> *g_freeze_cbs;
+static bool g_freeze_paused;
+static uint64_t g_freeze_submitted, g_freeze_completed, g_freeze_blocked;
+static double g_freeze_gpu_end;
+
+static void ds4_freeze_reap(void) {
+    for (NSUInteger i = g_freeze_cbs.count; i > 0; i--) {
+        id<MTLCommandBuffer> cb = g_freeze_cbs[i - 1];
+        if (cb.status == MTLCommandBufferStatusError || cb.error) {
+            fprintf(stderr, "FREEZE_FAILURE GPU error: %s\n", cb.error.description.UTF8String);
+            abort();
+        }
+        if (cb.status == MTLCommandBufferStatusCompleted) {
+            if (cb.GPUEndTime > g_freeze_gpu_end) g_freeze_gpu_end = cb.GPUEndTime;
+            g_freeze_completed++;
+            [g_freeze_cbs removeObjectAtIndex:i - 1];
+        }
+    }
+}
+
+static void ds4_freeze_commit(id<MTLCommandBuffer> cb) {
+    const char *dir = getenv("DS4_FREEZE_DIR");
+    if (!dir || !*dir) { [cb commit]; return; }
+    pthread_mutex_lock(&g_freeze_mu);
+    if (g_freeze_paused) {
+        g_freeze_blocked++;
+        fprintf(stderr, "FREEZE_GPU blocked=%llu submitted=%llu\n",
+                (unsigned long long)g_freeze_blocked, (unsigned long long)g_freeze_submitted);
+    }
+    while (g_freeze_paused) pthread_cond_wait(&g_freeze_cv, &g_freeze_mu);
+    ds4_freeze_reap();
+    if (!g_freeze_cbs) g_freeze_cbs = [NSMutableArray new];
+    [g_freeze_cbs addObject:cb];
+    [cb commit];
+    g_freeze_submitted++;
+    pthread_mutex_unlock(&g_freeze_mu);
+}
+
 /* ---- Encoder timeline diagnostic (DS4_METAL_ENCODER_TIMELINE=<file>) ----
  * Gives every batch dispatch group its own compute pass with stage-boundary
  * GPU timestamps, so one decode token can be read as a per-kernel GPU
@@ -1604,7 +1646,7 @@ static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, con
     if (!owned) return 1;
 
     const double t_commit = ds4_gpu_now_ms();
-    [cb commit];
+    ds4_freeze_commit(cb);
     int ok = ds4_gpu_wait_pending_command_buffers(label);
     if (!ds4_gpu_wait_command_buffer(cb, label)) {
         ok = 0;
@@ -3025,7 +3067,7 @@ static int ds4_gpu_warm_model_views(void) {
     }
     ds4_gpu_end_compute_encoder(cb, enc);
 
-    [cb commit];
+    ds4_freeze_commit(cb);
     [cb waitUntilCompleted];
 
     if (cb.status == MTLCommandBufferStatusError) {
@@ -9256,7 +9298,7 @@ int ds4_gpu_test_mxfp4_down_half_lut(uint16_t *legacy_bits,
         [enc dispatchThreadgroups:MTLSizeMake((count + 255u) / 256u, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
         [enc endEncoding];
-        [cb commit];
+        ds4_freeze_commit(cb);
         if (!ds4_gpu_wait_command_buffer(cb, "MXFP4 half-LUT raw-bit test")) {
             return 0;
         }
@@ -9587,7 +9629,7 @@ int ds4_gpu_flush_commands(void) {
     id<MTLCommandBuffer> cb = g_batch_cb;
     g_batch_cb = nil;
     g_batch_has_work = NO;
-    [cb commit];
+    ds4_freeze_commit(cb);
     [g_pending_cbs addObject:cb];
     ds4_gpu_stream_expert_cache_note_batch_committed();
 
@@ -10213,7 +10255,7 @@ int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *
         id<MTLCommandBuffer> cb = g_batch_cb;
         g_batch_cb = nil;
         g_batch_has_work = NO;
-        [cb commit];
+        ds4_freeze_commit(cb);
         ds4_gpu_stream_expert_cache_note_batch_committed();
 
         const char *what = label ? label : "selected-id overlap";
@@ -10611,7 +10653,7 @@ static void *ds4_gpu_tp_keepalive_thread(void *arg) {
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)ka_tgs, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
-            [cb commit];
+            ds4_freeze_commit(cb);
             [cb waitUntilCompleted];
         }
     }
@@ -11376,7 +11418,7 @@ int ds4_gpu_warm_command_queue(void) {
         [enc setBytes:&iters length:sizeof(iters) atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
-        [cb commit];
+        ds4_freeze_commit(cb);
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return 0;
     }
@@ -11415,7 +11457,7 @@ static void *ds4_gpu_queue_keepalive_thread(void *arg) {
             [enc setBytes:&iters length:sizeof(iters) atIndex:1];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
-            [cb commit];
+            ds4_freeze_commit(cb);
         }
         for (uint64_t slept = 0; slept < period_ms && !g_queue_keepalive_stop; slept += 50)
             usleep(50000);
@@ -11484,7 +11526,7 @@ static int ds4_gpu_signal_batch_and_wait_event(const char *label) {
         const uint64_t value = ++g_selected_readback_event_value;
         [cb encodeSignalEvent:g_selected_readback_event value:value];
         g_batch_has_work = YES;
-        [cb commit];
+        ds4_freeze_commit(cb);
         ds4_gpu_stream_expert_cache_note_batch_committed();
 
         const BOOL signaled = [g_selected_readback_event waitUntilSignaledValue:value timeoutMS:60000];
@@ -11604,6 +11646,32 @@ int ds4_gpu_synchronize(void) {
 static void qwen4_nax_release_scratch(void);
 static void qwen4_batch_release_scratch(void);
 
+uint64_t ds4_gpu_freeze(int paused) {
+    const char *dir = getenv("DS4_FREEZE_DIR");
+    if (!dir || !*dir) abort();
+    if (paused && !ds4_gpu_synchronize()) abort();
+    pthread_mutex_lock(&g_freeze_mu);
+    if (paused) {
+        if (g_freeze_paused || g_batch_cb) abort();
+        g_freeze_paused = true;
+        for (id<MTLCommandBuffer> cb in g_freeze_cbs) [cb waitUntilCompleted];
+        ds4_freeze_reap();
+    }
+    if (!g_freeze_paused || g_freeze_cbs.count || g_freeze_submitted != g_freeze_completed) abort();
+    task_vm_info_data_t vm = {0};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n);
+    fprintf(stderr, "FREEZE_GPU %s submitted=%llu completed=%llu outstanding=%lu blocked=%llu gpu_end=%.9f metal_bytes=%llu footprint=%llu\n",
+            paused ? "ACK" : "RESUME", (unsigned long long)g_freeze_submitted,
+            (unsigned long long)g_freeze_completed, (unsigned long)g_freeze_cbs.count,
+            (unsigned long long)g_freeze_blocked, g_freeze_gpu_end,
+            (unsigned long long)g_device.currentAllocatedSize, (unsigned long long)vm.phys_footprint);
+    uint64_t submitted = g_freeze_submitted;
+    if (!paused) { g_freeze_paused = false; pthread_cond_broadcast(&g_freeze_cv); }
+    pthread_mutex_unlock(&g_freeze_mu);
+    return submitted;
+}
+
 void ds4_gpu_cleanup(void) {
     if (!g_initialized) return;
     ds4_gpu_queue_keepalive_stop_thread();
@@ -11613,7 +11681,7 @@ void ds4_gpu_cleanup(void) {
         ds4_gpu_parallel_ffn_reset_state(YES);
         if (g_batch_cb) {
             ds4_gpu_close_batch_encoder();
-            [g_batch_cb commit];
+            ds4_freeze_commit(g_batch_cb);
             [g_batch_cb waitUntilCompleted];
             g_batch_cb = nil;
             if (g_stream_expert_cache_batch_seq > g_stream_expert_cache_done_seq) {
@@ -11622,6 +11690,13 @@ void ds4_gpu_cleanup(void) {
             g_stream_expert_cache_batch_seq = 0;
         }
         (void)ds4_gpu_wait_pending_command_buffers("cleanup");
+        if (g_freeze_cbs) {
+            pthread_mutex_lock(&g_freeze_mu);
+            for (id<MTLCommandBuffer> cb in g_freeze_cbs) [cb waitUntilCompleted];
+            ds4_freeze_reap();
+            g_freeze_cbs = nil;
+            pthread_mutex_unlock(&g_freeze_mu);
+        }
         if (ds4_gpu_stream_expert_timing_summary_enabled() &&
             getenv("DS4_METAL_MEMORY_REPORT") == NULL) {
             ds4_gpu_print_memory_report("at cleanup");
@@ -39266,7 +39341,7 @@ int ds4_gpu_glm_routed_moe_one_tensor(
             const int resident_owned = owned;
             if (owned) {
                 resident_cb = cb;
-                [resident_cb commit];
+                ds4_freeze_commit(resident_cb);
                 cb = nil;
             } else {
                 ok = ds4_gpu_flush_commands();

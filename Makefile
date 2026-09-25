@@ -1133,7 +1133,12 @@ clean:
 	rm -f speed-bench/session_concurrency_bench
 
 # The active tokenizer includes generated Unicode classes.
-ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
+ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc ds4_freeze.h
+
+.PHONY: test-freeze-control
+test-freeze-control:
+	$(CC) $(CFLAGS) -o /tmp/ds4-freeze-control-test tests/test_freeze_control.c
+	/tmp/ds4-freeze-control-test
 .PHONY: test-v41-direction
 test-v41-direction:
 	$(CC) $(CFLAGS) -o /tmp/ds41-direction-test tests/test_v41_direction.c -lm

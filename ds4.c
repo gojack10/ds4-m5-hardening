@@ -16,6 +16,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include "ds4_freeze.h"
 #include <float.h>
 #include <inttypes.h>
 #include <ctype.h>
@@ -40358,6 +40359,8 @@ static ds4_context_memory ds41_graph_memory(uint32_t ctx) {
 }
 
 static void ds41_graph_reset(ds41_gpu_graph *g) {
+    if (getenv("DS4_FREEZE_DIR"))
+        fprintf(stderr, "FREEZE_RESET graph=%p old_pos=%u\n", (void *)g, g->pos);
     if (g->intervention) g->intervention->captured = 0;
     g->pos = 0;
     g->valid = true;
@@ -59111,6 +59114,8 @@ static void qwen4_graph_dump_last_attn(ds4_qwen4_gpu_graph *g, uint32_t il, uint
 }
 
 static void qwen4_graph_reset(ds4_qwen4_gpu_graph *g) {
+    if (ds4_freeze_dir())
+        fprintf(stderr, "FREEZE_RESET graph=%p old_pos=%u\n", (void *)g, g->pos);
     (void)ds4_gpu_synchronize();
     const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
     const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
@@ -61219,6 +61224,7 @@ typedef struct {
 
 struct ds4_session {
     ds4_engine *engine;
+    const char *freeze_request_id; /* borrowed only for the owning request */
     ds4_dist_session *distributed;
     uint64_t tp_session_id;
     uint64_t glm_reserved_graph_bytes;
@@ -76346,6 +76352,130 @@ int ds4_session_sync_multimodal(
     return rc;
 }
 
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+static uint64_t freeze_hash(uint64_t h, const void *data, size_t n) {
+    const unsigned char *p = data;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * UINT64_C(1099511628211);
+    return h;
+}
+
+static uint64_t freeze_tensor_hash(uint64_t h, ds4_gpu_tensor *t, uint64_t n) {
+    if (!t || n > ds4_gpu_tensor_bytes(t) || !ds4_gpu_tensor_contents(t)) abort();
+    return freeze_hash(h, ds4_gpu_tensor_contents(t), n);
+}
+
+static uint64_t freeze_state_hash(ds4_session *s) {
+    /* Observational fingerprint, not serialization or a cryptographic proof.
+     * The entire session/graph and caller stack remain alive while parked. */
+    uint64_t h = freeze_hash(UINT64_C(14695981039346656037), s, sizeof(*s));
+    h = freeze_hash(h, s->checkpoint.v, s->checkpoint.len * sizeof(int));
+    if (s->checkpoint_valid) h = freeze_hash(h, s->logits, DS4_N_VOCAB * sizeof(float));
+    if (ds4_session_is_qwen4(s)) {
+        ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+        const uint64_t rows = g->pos;
+        const uint64_t kv_bytes = rows * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
+        for (uint32_t i = 0; i < DS4_N_LAYER; i++) {
+            if (g->layer_lin_state[i]) {
+                h = freeze_tensor_hash(h, g->layer_lin_state[i], ds4_gpu_tensor_bytes(g->layer_lin_state[i]));
+                h = freeze_tensor_hash(h, g->layer_lin_hist[i], ds4_gpu_tensor_bytes(g->layer_lin_hist[i]));
+            } else {
+                h = freeze_tensor_hash(h, g->layer_k_cache[i], kv_bytes);
+                h = freeze_tensor_hash(h, g->layer_v_cache[i], kv_bytes);
+                h = freeze_tensor_hash(h, g->layer_ik_cache[i], rows * DS4_N_INDEXER_HEAD_DIM * sizeof(float));
+                h = freeze_tensor_hash(h, g->layer_block_key[i], (rows / 4u + 1u) * DS4_N_INDEXER_HEAD_DIM * 2u);
+            }
+        }
+        h = freeze_tensor_hash(h, g->ple_hist, ds4_gpu_tensor_bytes(g->ple_hist));
+        if (g->mtp_R) h = freeze_tensor_hash(h, g->mtp_R, ds4_gpu_tensor_bytes(g->mtp_R));
+        return h;
+    }
+    ds41_gpu_graph *g = &s->ds41_graph;
+    for (int i = 0; i < 40; i++)
+        h = freeze_tensor_hash(h, g->window[i], ds4_gpu_tensor_bytes(g->window[i]));
+    for (int i = 0; i < 4; i++) {
+        uint64_t rows = g->pos / (i < 3 ? 2u : 1u) + 1u;
+        h = freeze_tensor_hash(h, g->compressed[i], rows * 512u * sizeof(float));
+        h = freeze_tensor_hash(h, g->index_cache[i], rows * 128u * sizeof(float));
+        h = freeze_tensor_hash(h, g->previous_kv[i], 512u * sizeof(float));
+        h = freeze_tensor_hash(h, g->previous_score[i], 512u * sizeof(float));
+    }
+    return freeze_tensor_hash(h, g->residual, ds4_gpu_tensor_bytes(g->residual));
+}
+#endif
+
+void ds4_session_set_freeze_request(ds4_session *s, const char *request_id) {
+    s->freeze_request_id = request_id;
+}
+
+/* ponytail: local file control for one serial text request; no scheduler/API.
+ * Retain the caller's stack, including prefill tail and speculative decode state.
+ * Once ACK is published, only matching explicit resume can return the GPU lease.
+ * Cancellation/SIGTERM must not silently reopen it while a borrower computes. */
+void ds4_session_freeze_boundary(ds4_session *s, const char *phase) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (!ds4_freeze_dir() || !s->freeze_request_id || !*s->freeze_request_id) return;
+    if (s->distributed || s->sync_image_count ||
+        (!ds4_session_is_qwen4(s) && !ds4_session_is_ds41(s))) return;
+    static uint64_t last_ticket;
+    int dir = ds4_freeze_open_dir();
+    if (dir < 0) return;
+    char text[1024], *wanted, *request;
+    uint64_t pid, ticket;
+    if (!ds4_freeze_read(dir, "request", text, sizeof(text)) ||
+        !ds4_freeze_parse(text, &pid, &ticket, &wanted, &request) ||
+        pid != (uint64_t)getpid() || ticket <= last_ticket ||
+        strcmp(wanted, phase) || strcmp(request, s->freeze_request_id)) {
+        close(dir);
+        return;
+    }
+    uint32_t pos = ds4_session_is_qwen4(s) ? s->qwen4_graph.pos : s->ds41_graph.pos;
+    if (pos != (uint32_t)s->checkpoint.len ||
+        (ds4_session_is_ds41(s) && (s->ds41_graph.tp_world != 1 || !s->ds41_graph.valid))) {
+        close(dir);
+        return;
+    }
+    last_ticket = ticket;
+    double boundary = now_sec();
+    uint64_t submitted = ds4_gpu_freeze(1);
+    uint64_t before = freeze_state_hash(s);
+    /* Exclusive create refuses a stale/symlink temporary file. */
+    int fd = openat(dir, "ack.tmp", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
+    if (!f) abort(); /* fail closed, never grant on an unverified publication */
+    int written = fprintf(f, "{\"ticket\":%llu,\"phase\":\"%s\",\"pid\":%d,\"session\":\"%p\",\"pos\":%u,\"checkpoint_valid\":%d,\"hash\":\"%016llx\",\"submitted\":%llu,\"completed\":%llu,\"outstanding\":0,\"boundary\":%.9f,\"ack\":%.9f}\n",
+            (unsigned long long)ticket, phase, getpid(), (void *)s, pos, s->checkpoint_valid,
+            (unsigned long long)before, (unsigned long long)submitted,
+            (unsigned long long)submitted, boundary, now_sec());
+    if (written < 0 || fclose(f) || renameat(dir, "ack.tmp", dir, "ack")) abort();
+    fprintf(stderr, "FREEZE_STATE ACK ticket=%llu phase=%s session=%p pos=%u hash=%016llx\n",
+            (unsigned long long)ticket, phase, (void *)s, pos, (unsigned long long)before);
+    uint64_t rejected_pid = 0, rejected_ticket = 0;
+    for (;;) {
+        uint64_t resume_pid, resume;
+        if (ds4_freeze_read(dir, "resume", text, sizeof(text)) &&
+            ds4_freeze_parse(text, &resume_pid, &resume, NULL, NULL)) {
+            if (resume_pid == pid && resume == ticket) break;
+            if (resume_pid != rejected_pid || resume != rejected_ticket) {
+                fprintf(stderr, "FREEZE_REJECT resume_pid=%llu ticket=%llu expected=%llu\n",
+                        (unsigned long long)resume_pid, (unsigned long long)resume,
+                        (unsigned long long)ticket);
+                rejected_pid = resume_pid;
+                rejected_ticket = resume;
+            }
+        }
+        usleep(10000);
+    }
+    uint64_t after = freeze_state_hash(s);
+    fprintf(stderr, "FREEZE_STATE RESUME ticket=%llu phase=%s session=%p pos=%u hash=%016llx unchanged=%d t=%.9f\n",
+            (unsigned long long)ticket, phase, (void *)s, pos, (unsigned long long)after, before == after, now_sec());
+    if (before != after) abort();
+    if (ds4_gpu_freeze(0) != submitted) abort();
+    close(dir);
+#else
+    (void)s; (void)phase;
+#endif
+}
+
 static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
     if (!s || !prompt) {
         snprintf(err, errlen, "missing session or prompt");
@@ -76417,6 +76547,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
              * may leave it as the live session. Every completed chunk needs
              * its own logits as well as recurrent/KV state. */
             s->checkpoint_valid = false;
+            if (ds4_freeze_dir())
+                fprintf(stderr, "FREEZE_PREFILL session=%p from=%d count=%u total=%d\n",
+                        (void *)s, i, chunk, prompt->len);
             if (!qwen4_graph_forward_tokens(&s->qwen4_graph, &e->model, &e->weights,
                                             prompt->v + i, chunk, s->logits, false)) {
                 snprintf(err, errlen, "Qwen3.8 prefill failed at token %d", i);
@@ -76429,6 +76562,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = true;
             s->qwen4_rewound = false;
             s->mtp_draft_valid = false;
+            if (i < prompt->len) ds4_session_freeze_boundary(s, "prefill");
             if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
         s->qwen4_graph.vis_spans = NULL;
@@ -76537,6 +76671,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             /* Never add an encoder sweep just to defer the decoder. A short
              * remainder finishes the pending decoder here, then runs normally. */
             const bool layer_major = count > 1u;
+            if (getenv("DS4_FREEZE_DIR"))
+                fprintf(stderr, "FREEZE_PREFILL session=%p from=%d count=%u total=%d\n",
+                        (void *)s, i, count, prompt->len);
             const bool ok = short_count ?
                 ds41_graph_short_prefill(g, &e->model, &e->weights, prompt->v + i, count) :
                 layer_major ?
@@ -76563,6 +76700,8 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             decoder_pending = defer_decoder;
             pending_logits = true;
             s->checkpoint_valid = false;
+            if (!decoder_pending && i < prompt->len)
+                ds4_session_freeze_boundary(s, "prefill");
             if (s->progress)
                 s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }

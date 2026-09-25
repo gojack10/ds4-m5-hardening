@@ -14938,6 +14938,12 @@ decode_again:
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
            ds4_session_pos(slot->session) < ds4_session_ctx(slot->session)) {
+        if (getenv("DS4_FREEZE_DIR")) {
+            fprintf(stderr, "FREEZE_DECODE request=%s job=%p session=%p completion=%d pos=%d t=%.9f\n",
+                    j->req.request_id, (void *)j, (void *)slot->session, completion,
+                    ds4_session_pos(slot->session), now_sec());
+            ds4_session_freeze_boundary(slot->session, "decode");
+        }
         dsml_decode_state dsml_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
         const bool in_tool_call = dsml_decode_state_is_tool(dsml_state);
@@ -15793,14 +15799,20 @@ decode_again:
  * return in the large protocol/generation path. The callback is cleared before
  * the client thread can destroy its stack-owned job. */
 static void generate_job(server *s, server_slot *slot, job *j) {
+    if (getenv("DS4_FREEZE_DIR"))
+        fprintf(stderr, "FREEZE_REQUEST request=%s job=%p session=%p pid=%d\n",
+                j->req.request_id, (void *)j, (void *)slot->session, getpid());
     server_activity_set_provenance(slot, j->req.request_id, j->req.origin);
     pthread_mutex_lock(&s->model_mu);
     slot->running = j;
     pthread_mutex_unlock(&s->model_mu);
 
+    if (getenv("DS4_FREEZE_DIR") && s->slot_count == 1)
+        ds4_session_set_freeze_request(slot->session, j->req.request_id);
     ds4_session_set_cancel(slot->session, job_cancelled, j);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
     ds4_session_set_cancel(slot->session, NULL, NULL);
+    if (getenv("DS4_FREEZE_DIR")) ds4_session_set_freeze_request(slot->session, NULL);
 
     pthread_mutex_lock(&s->model_mu);
     if (slot->running == j) slot->running = NULL;
