@@ -68,4 +68,22 @@ static inline int ds4_freeze_parse(char *text, uint64_t *pid, uint64_t *ticket,
     }
     return strtok_r(NULL, " \t\r\n", &save) == NULL;
 }
+
+/* Held cancellation is request-incarnation-bound, not the idle terminal syntax. */
+static inline int ds4_retire_parse(char *text, uint64_t *pid, uint64_t *nonce,
+                                   uint64_t *ticket, char **request) {
+    char *save, *p = strtok_r(text, " \t\r\n", &save);
+    uint64_t *fields[] = {pid, nonce, ticket};
+    for (int i = 0; i < 3; i++) {
+        if (!p || !ds4_freeze_number(p, fields[i])) return 0;
+        p = strtok_r(NULL, " \t\r\n", &save);
+    }
+    *request = p;
+    return p && !strtok_r(NULL, " \t\r\n", &save);
+}
+static inline int ds4_retire_status_parse(char *text, uint64_t *pid, uint64_t *nonce,
+                                          uint64_t *ticket, uint64_t *serial) {
+    char *s;
+    return ds4_retire_parse(text, pid, nonce, ticket, &s) && ds4_freeze_number(s, serial);
+}
 #endif

@@ -1135,6 +1135,24 @@ clean:
 # The active tokenizer includes generated Unicode classes.
 ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc ds4_freeze.h
 
+ds4_server.o ds4_server_cpu.o ds4_test.o: ds4_terminal.h ds4_freeze.h ds4_gpu.h
+
+# Build only: execution requires the shared GPU lease and engine idleness.
+tests/test_terminal_metal.o: tests/test_terminal_metal.m ds4_metal.m ds4_terminal.h ds4_freeze.h ds4_gpu.h $(METAL_SRCS)
+	$(CC) $(OBJCFLAGS) -c -o $@ $<
+
+tests/test_terminal_metal: tests/test_terminal_metal.o $(filter-out ds4_metal.o,$(CORE_OBJS))
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+tests/test_terminal_request: tests/test_terminal_request.c ds4_terminal.h ds4_freeze.h $(CORE_OBJS)
+	$(CC) $(CFLAGS) -o $@ tests/test_terminal_request.c $(CORE_OBJS) $(METAL_LDLIBS)
+
+tests/test_mtp_request: tests/test_mtp_request.c ds4_terminal.h ds4_freeze.h $(CORE_OBJS)
+	$(CC) $(CFLAGS) -o $@ tests/test_mtp_request.c $(CORE_OBJS) $(METAL_LDLIBS)
+
+tests/test_retire_request: tests/test_retire_request.c ds4_terminal.h ds4_freeze.h $(CORE_OBJS)
+	$(CC) $(CFLAGS) -o $@ tests/test_retire_request.c $(CORE_OBJS) $(METAL_LDLIBS)
+
 .PHONY: test-freeze-control
 test-freeze-control:
 	$(CC) $(CFLAGS) -o /tmp/ds4-freeze-control-test tests/test_freeze_control.c

@@ -606,7 +606,11 @@ void ds4_session_rewind(ds4_session *s, int pos);
 int ds4_session_pos(ds4_session *s);
 /* Opt-in Metal retained boundary; request_id is borrowed until cleared. */
 void ds4_session_set_freeze_request(ds4_session *s, const char *request_id);
-void ds4_session_freeze_boundary(ds4_session *s, const char *phase);
+/* True only for an explicitly retired hold; caller must unwind without GPU work. */
+bool ds4_session_freeze_boundary(ds4_session *s, const char *phase);
+bool ds4_session_freeze_retiring(ds4_session *s);
+/* Serial owner only, after request stack/readers unwind; polls fresh status too. */
+void ds4_session_retirement_complete(ds4_session *s);
 int ds4_session_ctx(ds4_session *s);
 int ds4_session_prefill_cap(ds4_session *s);
 int ds4_engine_routed_quant_bits(ds4_engine *e);

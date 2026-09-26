@@ -6,6 +6,7 @@
 #include "ds4_help.h"
 #include "ds4_kvstore.h"
 #include "ds4_tp.h"
+#include "ds4_terminal.h"
 #include "rax.h"
 
 /* OpenAI/Anthropic compatible local server.
@@ -10551,7 +10552,9 @@ struct server {
     job *head;
     job *tail;
     bool stopping;
+    ds4_terminal_control terminal; /* protected by mu; serviced only by serial owner */
     int clients;
+    int admitting; /* request parsing can encode images before enqueue */
     FILE *trace;
     pthread_mutex_t trace_mu;
     uint64_t trace_seq;
@@ -13215,6 +13218,7 @@ static int server_session_sync_impl(server *s, server_slot *slot,
         if (!server_prefill_enter(s, slot, recovery))
             return DS4_SESSION_SYNC_INTERRUPTED;
         int rc = ds4_session_sync(slot->session, prompt, err, errlen);
+        if (ds4_session_freeze_retiring(slot->session)) job_mark_cancelled(slot->running);
         server_prefill_leave(s);
         return rc;
     }
@@ -13649,6 +13653,8 @@ static bool restore_clean_prompt_frontier(server *s, server_slot *slot,
                                           uint64_t trace_id,
                                           const char *reason) {
     if (!s || !slot || !j || !prompt) return false;
+    /* Retired holds must never run ordinary cancellation's rebuild/rewind. */
+    if (ds4_session_freeze_retiring(slot->session)) return false;
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
 
@@ -14942,7 +14948,10 @@ decode_again:
             fprintf(stderr, "FREEZE_DECODE request=%s job=%p session=%p completion=%d pos=%d t=%.9f\n",
                     j->req.request_id, (void *)j, (void *)slot->session, completion,
                     ds4_session_pos(slot->session), now_sec());
-            ds4_session_freeze_boundary(slot->session, "decode");
+            if (ds4_session_freeze_boundary(slot->session, "decode")) {
+                job_mark_cancelled(j);
+                break;
+            }
         }
         dsml_decode_state dsml_state = j->req.kind == REQ_CHAT && j->req.has_tools ?
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
@@ -15807,12 +15816,17 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     slot->running = j;
     pthread_mutex_unlock(&s->model_mu);
 
-    if (getenv("DS4_FREEZE_DIR") && s->slot_count == 1)
+    if (ds4_freeze_dir() && s->terminal.supported)
         ds4_session_set_freeze_request(slot->session, j->req.request_id);
     ds4_session_set_cancel(slot->session, job_cancelled, j);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
     ds4_session_set_cancel(slot->session, NULL, NULL);
     if (getenv("DS4_FREEZE_DIR")) ds4_session_set_freeze_request(slot->session, NULL);
+    if (ds4_session_freeze_retiring(slot->session)) {
+        pthread_mutex_lock(&s->mu);
+        s->terminal.closed = s->terminal.retired = true;
+        pthread_mutex_unlock(&s->mu);
+    }
 
     pthread_mutex_lock(&s->model_mu);
     if (slot->running == j) slot->running = NULL;
@@ -15934,7 +15948,9 @@ static void dispatch_jobs_locked(server *s) {
 
 static bool enqueue(server *s, job *j) {
     pthread_mutex_lock(&s->mu);
-    if (s->stopping) {
+    if (s->stopping || s->terminal.closed) {
+        fprintf(stderr, "TERMINAL_ADMISSION_DENIED closed=%d stopping=%d\n",
+                s->terminal.closed, s->stopping);
         pthread_mutex_unlock(&s->mu);
         return false;
     }
@@ -15952,8 +15968,26 @@ static bool enqueue(server *s, job *j) {
 
 static job *dequeue(server *s) {
     pthread_mutex_lock(&s->mu);
-    while (!s->head && !s->stopping) pthread_cond_wait(&s->cv, &s->mu);
-    if (!s->head) {
+    for (;;) {
+        /* We return here only after generate_job and job_complete: HTTP EOF
+         * alone cannot bring us here. Native close also drains keepalive/tails.
+         * The same mutex excludes enqueue until closed admission is visible. */
+        if (ds4_freeze_dir()) {
+            if (!s->admitting && ds4_session_freeze_retiring(s->slots[0].session))
+                ds4_session_retirement_complete(s->slots[0].session);
+            ds4_terminal_poll(&s->terminal, !s->head && !s->admitting && !s->stopping);
+        }
+        if (s->stopping || (s->head && !s->terminal.closed)) break;
+        if (!ds4_freeze_dir()) pthread_cond_wait(&s->cv, &s->mu);
+        else {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_nsec += 10000000;
+            if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&s->cv, &s->mu, &until);
+        }
+    }
+    if (!s->head || s->terminal.closed) {
         pthread_mutex_unlock(&s->mu);
         return NULL;
     }
@@ -16415,6 +16449,7 @@ static void *client_main(void *arg) {
     int fd = ca->fd;
     free(ca);
 
+    bool admitted = false;
     http_request hr = {0};
     if (!read_http_request(fd, &hr)) {
         http_error(fd, s->enable_cors, 400, "bad HTTP request");
@@ -16448,6 +16483,21 @@ static void *client_main(void *arg) {
         goto done;
     }
 
+    /* Parsing may perform vision GPU work, so admission precedes parsing,
+     * not merely enqueue. The serial terminal poll uses this same mutex. */
+    if (ds4_freeze_dir()) {
+        pthread_mutex_lock(&s->mu);
+        if (!s->stopping && !s->terminal.closed) {
+            s->admitting++;
+            admitted = true;
+        }
+        pthread_mutex_unlock(&s->mu);
+        if (!admitted) {
+            http_error(fd, s->enable_cors, 503, "server admission closed or shutting down");
+            http_request_free(&hr);
+            goto done;
+        }
+    }
     request req;
     char err[160];
     bool ok = false;
@@ -16499,7 +16549,7 @@ static void *client_main(void *arg) {
     pthread_cond_init(&j.cv, NULL);
 
     if (!enqueue(s, &j)) {
-        http_error(fd, s->enable_cors, 503, "server shutting down");
+        http_error(fd, s->enable_cors, 503, "server admission closed or shutting down");
         pthread_cond_destroy(&j.cv);
         pthread_mutex_destroy(&j.mu);
         request_free(&j.req);
@@ -16511,6 +16561,12 @@ static void *client_main(void *arg) {
     pthread_mutex_destroy(&j.mu);
     request_free(&j.req);
 done:
+    if (admitted) {
+        pthread_mutex_lock(&s->mu);
+        s->admitting--;
+        pthread_cond_signal(&s->cv);
+        pthread_mutex_unlock(&s->mu);
+    }
     close(fd);
     client_done(s);
     return NULL;
@@ -17288,6 +17344,12 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: tracing session to %s", cfg.trace_path);
     }
 
+    ds4_terminal_init(&s.terminal,
+        !s.batched_mode && s.slot_count == 1 && !s.tp_leader &&
+        cfg.engine.backend == DS4_BACKEND_METAL && !cfg.engine.ssd_streaming &&
+        cfg.engine.distributed.role == DS4_DISTRIBUTED_NONE &&
+        (ds4_engine_is_qwen4(engine) || ds4_engine_is_deepseek41(engine)));
+
     pthread_t worker = (pthread_t){0};
     int slot_threads_started = 0;
     bool decode_thread_started = false;
@@ -17422,6 +17484,21 @@ static void test_server_bind_slot(server *s, server_slot *slot) {
     slot->id = 0;
     s->slots = slot;
     s->slot_count = 1;
+}
+
+static void test_terminal_admission(void) {
+    server s = {0};
+    job j = {0};
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_cond_init(&s.cv, NULL);
+    s.terminal.closed = true;
+    TEST_ASSERT(!enqueue(&s, &j));
+    TEST_ASSERT(!s.head && !s.tail);
+    s.terminal.closed = false;
+    TEST_ASSERT(enqueue(&s, &j));
+    TEST_ASSERT(s.head == &j && s.tail == &j);
+    pthread_cond_destroy(&s.cv);
+    pthread_mutex_destroy(&s.mu);
 }
 
 static void test_batched_prefill_round_robin(void) {
@@ -24175,6 +24252,7 @@ static void ds4_server_unit_tests_run(void) {
     test_anthropic_tool_image_output();
     test_responses_tool_image_output();
     test_server_image_embedding_cache();
+    test_terminal_admission();
     test_batched_prefill_round_robin();
     test_mixed_prefill_quantum_option();
     test_multimodal_prefill_resume_frontier();

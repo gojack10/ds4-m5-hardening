@@ -61225,6 +61225,9 @@ typedef struct {
 struct ds4_session {
     ds4_engine *engine;
     const char *freeze_request_id; /* borrowed only for the owning request */
+    uint64_t freeze_nonce, retire_ticket, retire_serial;
+    uint64_t freeze_generated, freeze_resume_ticket;
+    bool retire_complete;
     ds4_dist_session *distributed;
     uint64_t tp_session_id;
     uint64_t glm_reserved_graph_bytes;
@@ -75199,7 +75202,7 @@ static void qwen4_spec_note_first_draft(ds4_session *s, bool accepted_first) {
  * it is the target argmax; exact sampling treats it as a point-mass proposal
  * (accept with p(draft), else replay a residual sample) and always runs at
  * depth 2. */
-static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float temperature, int top_k,
+static int ds4_session_qwen4_spec_cycle_impl(ds4_session *s, int first_token, float temperature, int top_k,
                                         float top_p, float min_p, uint64_t *rng, bool exact_sampling,
                                         int *accepted, int accepted_cap,
                                         char *err, size_t errlen) {
@@ -75427,6 +75430,27 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     }
     accepted[0] = first_token;
     return 1;
+}
+
+/* Engine-origin committed-cycle progress, BEFORE server buffering/pruning.
+ * Ordinals never rewind; positions may. A host maps the saved resume ticket to
+ * its run and must reject every ordinal at/below the pause high-water. Draft
+ * predictions alone are not progress. No telemetry or counter work when OFF. */
+static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float temperature, int top_k,
+                                        float top_p, float min_p, uint64_t *rng, bool exact_sampling,
+                                        int *accepted, int accepted_cap, char *err, size_t errlen) {
+    int n = ds4_session_qwen4_spec_cycle_impl(s, first_token, temperature, top_k,
+                top_p, min_p, rng, exact_sampling, accepted, accepted_cap, err, errlen);
+    if (ds4_freeze_dir() && s->freeze_request_id && n > 0) {
+        for (int i = 0; i < n; i++) {
+            if (s->freeze_generated == UINT64_MAX) abort();
+            fprintf(stderr, "FREEZE_TOKEN pid=%d nonce=%llu session=%p ordinal=%llu position=%d token=%d resume_ticket=%llu t=%.9f\n",
+                    getpid(), (unsigned long long)s->freeze_nonce, (void *)s,
+                    (unsigned long long)++s->freeze_generated, s->checkpoint.len - n + i + 1,
+                    accepted[i], (unsigned long long)s->freeze_resume_ticket, now_sec());
+        }
+    }
+    return n;
 }
 #endif
 #endif
@@ -76372,7 +76396,8 @@ static uint64_t freeze_state_hash(ds4_session *s) {
     if (s->checkpoint_valid) h = freeze_hash(h, s->logits, DS4_N_VOCAB * sizeof(float));
     if (ds4_session_is_qwen4(s)) {
         ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
-        const uint64_t rows = g->pos;
+        /* Predictor rows can extend past the committed trunk frontier. */
+        const uint64_t rows = g->pos > g->mtp_pos ? g->pos : g->mtp_pos;
         const uint64_t kv_bytes = rows * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * 2u;
         for (uint32_t i = 0; i < DS4_N_LAYER; i++) {
             if (g->layer_lin_state[i]) {
@@ -76387,6 +76412,22 @@ static uint64_t freeze_state_hash(ds4_session *s) {
         }
         h = freeze_tensor_hash(h, g->ple_hist, ds4_gpu_tensor_bytes(g->ple_hist));
         if (g->mtp_R) h = freeze_tensor_hash(h, g->mtp_R, ds4_gpu_tensor_bytes(g->mtp_R));
+        /* All allocated rollback sets, including currently-invalid ones; graph
+         * scalar metadata/draft IDs/mtp_pos/PLE history are already in *s. */
+#define FREEZE_SNAPSHOT(prefix) do { \
+        for (uint32_t i = 0; i < DS4_N_LAYER; i++) { \
+            if (g->prefix##_lin_state[i]) \
+                h = freeze_tensor_hash(h, g->prefix##_lin_state[i], ds4_gpu_tensor_bytes(g->prefix##_lin_state[i])); \
+            if (g->prefix##_lin_hist[i]) \
+                h = freeze_tensor_hash(h, g->prefix##_lin_hist[i], ds4_gpu_tensor_bytes(g->prefix##_lin_hist[i])); \
+        } \
+        if (g->prefix##_ple_hist) \
+            h = freeze_tensor_hash(h, g->prefix##_ple_hist, ds4_gpu_tensor_bytes(g->prefix##_ple_hist)); \
+    } while (0)
+        FREEZE_SNAPSHOT(snap); FREEZE_SNAPSHOT(snap2); FREEZE_SNAPSHOT(snap0);
+#undef FREEZE_SNAPSHOT
+        if (s->qwen4_verify_logits)
+            h = freeze_hash(h, s->qwen4_verify_logits, 4u * DS4_N_VOCAB * sizeof(float));
         return h;
     }
     ds41_gpu_graph *g = &s->ds41_graph;
@@ -76404,21 +76445,66 @@ static uint64_t freeze_state_hash(ds4_session *s) {
 #endif
 
 void ds4_session_set_freeze_request(ds4_session *s, const char *request_id) {
+    if (request_id && s->retire_ticket) abort(); /* retired session is never reusable */
     s->freeze_request_id = request_id;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (request_id) {
+        do { arc4random_buf(&s->freeze_nonce, sizeof(s->freeze_nonce)); } while (!s->freeze_nonce);
+        s->freeze_generated = s->freeze_resume_ticket = 0;
+        if (ds4_freeze_dir()) fprintf(stderr, "FREEZE_BIND pid=%d nonce=%llu session=%p request=%s\n",
+            getpid(), (unsigned long long)s->freeze_nonce, (void *)s, request_id);
+    }
+#endif
+}
+
+bool ds4_session_freeze_retiring(ds4_session *s) { return s && s->retire_ticket; }
+
+/* Serial owner calls ONLY after request stack + admitted readers have unwound.
+ * A new status challenge rechecks the same held native ledger, never idle facts. */
+void ds4_session_retirement_complete(ds4_session *s) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (!s || !s->retire_ticket || s->freeze_request_id) return;
+    int dir = ds4_freeze_open_dir();
+    if (dir < 0) return;
+    uint64_t serial = 0, pid, nonce, ticket;
+    char text[1024];
+    if (s->retire_complete) {
+        if (!ds4_freeze_read(dir, "retire-status", text, sizeof(text)) ||
+            !ds4_retire_status_parse(text, &pid, &nonce, &ticket, &serial) ||
+            pid != (uint64_t)getpid() || nonce != s->freeze_nonce ||
+            ticket != s->retire_ticket || serial <= s->retire_serial) { close(dir); return; }
+    }
+    s->retire_complete = true;
+    s->retire_serial = serial;
+    ds4_terminal_receipt r = {0};
+    int ok = ds4_gpu_freeze_retired_status(s->retire_ticket, &r);
+    int fd = openat(dir, "retire-ack.tmp", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
+    if (!f) abort();
+    int n = fprintf(f, "{\"kind\":\"cancelled-held\",\"pid\":%d,\"nonce\":\"%llu\",\"ticket\":%llu,\"serial\":%llu,\"stack_unwound\":1,\"ok\":%d,\"closed\":%d,\"clean\":%d,\"failed\":%d,\"submitted\":%llu,\"completed\":%llu,\"outstanding\":%llu}\n",
+        getpid(), (unsigned long long)s->freeze_nonce, (unsigned long long)s->retire_ticket,
+        (unsigned long long)serial, ok, r.closed, r.clean, r.failed,
+        (unsigned long long)r.submitted, (unsigned long long)r.completed, (unsigned long long)r.outstanding);
+    if (n < 0 || fclose(f) || renameat(dir, "retire-ack.tmp", dir, "retire-ack")) abort();
+    close(dir);
+#else
+    (void)s;
+#endif
 }
 
 /* ponytail: local file control for one serial text request; no scheduler/API.
  * Retain the caller's stack, including prefill tail and speculative decode state.
  * Once ACK is published, only matching explicit resume can return the GPU lease.
  * Cancellation/SIGTERM must not silently reopen it while a borrower computes. */
-void ds4_session_freeze_boundary(ds4_session *s, const char *phase) {
+bool ds4_session_freeze_boundary(ds4_session *s, const char *phase) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (!ds4_freeze_dir() || !s->freeze_request_id || !*s->freeze_request_id) return;
+    if (s->retire_ticket) return true;
+    if (!ds4_freeze_dir() || !s->freeze_request_id || !*s->freeze_request_id) return false;
     if (s->distributed || s->sync_image_count ||
-        (!ds4_session_is_qwen4(s) && !ds4_session_is_ds41(s))) return;
+        (!ds4_session_is_qwen4(s) && !ds4_session_is_ds41(s))) return false;
     static uint64_t last_ticket;
     int dir = ds4_freeze_open_dir();
-    if (dir < 0) return;
+    if (dir < 0) return false;
     char text[1024], *wanted, *request;
     uint64_t pid, ticket;
     if (!ds4_freeze_read(dir, "request", text, sizeof(text)) ||
@@ -76426,13 +76512,13 @@ void ds4_session_freeze_boundary(ds4_session *s, const char *phase) {
         pid != (uint64_t)getpid() || ticket <= last_ticket ||
         strcmp(wanted, phase) || strcmp(request, s->freeze_request_id)) {
         close(dir);
-        return;
+        return false;
     }
     uint32_t pos = ds4_session_is_qwen4(s) ? s->qwen4_graph.pos : s->ds41_graph.pos;
     if (pos != (uint32_t)s->checkpoint.len ||
         (ds4_session_is_ds41(s) && (s->ds41_graph.tp_world != 1 || !s->ds41_graph.valid))) {
         close(dir);
-        return;
+        return false;
     }
     last_ticket = ticket;
     double boundary = now_sec();
@@ -76442,15 +76528,42 @@ void ds4_session_freeze_boundary(ds4_session *s, const char *phase) {
     int fd = openat(dir, "ack.tmp", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
     if (!f) abort(); /* fail closed, never grant on an unverified publication */
-    int written = fprintf(f, "{\"ticket\":%llu,\"phase\":\"%s\",\"pid\":%d,\"session\":\"%p\",\"pos\":%u,\"checkpoint_valid\":%d,\"hash\":\"%016llx\",\"submitted\":%llu,\"completed\":%llu,\"outstanding\":0,\"boundary\":%.9f,\"ack\":%.9f}\n",
-            (unsigned long long)ticket, phase, getpid(), (void *)s, pos, s->checkpoint_valid,
+    int written = fprintf(f, "{\"nonce\":\"%llu\",\"ticket\":%llu,\"phase\":\"%s\",\"pid\":%d,\"session\":\"%p\",\"pos\":%u,\"checkpoint_valid\":%d,\"generated\":%llu,\"resume_ticket\":%llu,\"hash\":\"%016llx\",\"submitted\":%llu,\"completed\":%llu,\"outstanding\":0,\"boundary\":%.9f,\"ack\":%.9f}\n",
+            (unsigned long long)s->freeze_nonce, (unsigned long long)ticket, phase, getpid(), (void *)s, pos, s->checkpoint_valid,
+            (unsigned long long)s->freeze_generated, (unsigned long long)s->freeze_resume_ticket,
             (unsigned long long)before, (unsigned long long)submitted,
             (unsigned long long)submitted, boundary, now_sec());
     if (written < 0 || fclose(f) || renameat(dir, "ack.tmp", dir, "ack")) abort();
     fprintf(stderr, "FREEZE_STATE ACK ticket=%llu phase=%s session=%p pos=%u hash=%016llx\n",
             (unsigned long long)ticket, phase, (void *)s, pos, (unsigned long long)before);
+    if (ds4_session_is_qwen4(s)) {
+        ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+        fprintf(stderr, "FREEZE_MTP ticket=%llu mtp=%d pos=%u mtp_pos=%u mtp_rows=%u draft=%d have=%d draft2=%d have2=%d parent=%d snap=%d/%u snap2=%d/%u snap0=%d/%u snapshots=%d/%d/%d verify=%d generated=%llu hash=%016llx\n",
+            (unsigned long long)ticket, s->engine->glm_mtp, g->pos, g->mtp_pos, g->mtp_last_rows,
+            s->glm_mtp_draft, s->glm_mtp_have, s->glm_mtp_draft2, s->glm_mtp_have2, s->glm_mtp_parent,
+            g->snap_valid, g->snap_pos, g->snap2_valid, g->snap2_pos, g->snap0_valid, g->snap0_pos,
+            !!g->snap_ple_hist, !!g->snap2_ple_hist, !!g->snap0_ple_hist, !!s->qwen4_verify_logits,
+            (unsigned long long)s->freeze_generated, (unsigned long long)before);
+    }
     uint64_t rejected_pid = 0, rejected_ticket = 0;
     for (;;) {
+        uint64_t retire_pid, nonce, retire;
+        char *retire_request;
+        /* Qwen serial text only: V4.1 unwinding can run a pending output head. */
+        if (ds4_session_is_qwen4(s) &&
+            ds4_freeze_read(dir, "retire", text, sizeof(text)) &&
+            ds4_retire_parse(text, &retire_pid, &nonce, &retire, &retire_request) &&
+            retire_pid == pid && nonce == s->freeze_nonce && retire == ticket &&
+            !strcmp(retire_request, s->freeze_request_id)) {
+            s->retire_ticket = ticket;
+            /* Atomically change hold kind, never reopen between them. Even an
+             * unknown conversion unwinds under the closed/poisoned native gate. */
+            (void)ds4_gpu_freeze_retire(ticket);
+            fprintf(stderr, "FREEZE_STATE RETIRING ticket=%llu nonce=%llu\n",
+                    (unsigned long long)ticket, (unsigned long long)nonce);
+            close(dir);
+            return true;
+        }
         uint64_t resume_pid, resume;
         if (ds4_freeze_read(dir, "resume", text, sizeof(text)) &&
             ds4_freeze_parse(text, &resume_pid, &resume, NULL, NULL)) {
@@ -76470,10 +76583,15 @@ void ds4_session_freeze_boundary(ds4_session *s, const char *phase) {
             (unsigned long long)ticket, phase, (void *)s, pos, (unsigned long long)after, before == after, now_sec());
     if (before != after) abort();
     if (ds4_gpu_freeze(0) != submitted) abort();
+    s->freeze_resume_ticket = ticket; /* only AFTER unchanged state + native reopen */
+    fprintf(stderr, "FREEZE_EPOCH pid=%d nonce=%llu ticket=%llu generated=%llu pos=%u t=%.9f\n",
+            getpid(), (unsigned long long)s->freeze_nonce, (unsigned long long)ticket,
+            (unsigned long long)s->freeze_generated, pos, now_sec());
     close(dir);
 #else
     (void)s; (void)phase;
 #endif
+    return false;
 }
 
 static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen) {
@@ -76562,7 +76680,11 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             s->checkpoint_valid = true;
             s->qwen4_rewound = false;
             s->mtp_draft_valid = false;
-            if (i < prompt->len) ds4_session_freeze_boundary(s, "prefill");
+            if (i < prompt->len && ds4_session_freeze_boundary(s, "prefill")) {
+                snprintf(err, errlen, "held request retired");
+                prefill_rc = DS4_SESSION_SYNC_INTERRUPTED;
+                break; /* no progress callback or further GPU work during unwind */
+            }
             if (s->progress) s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
         s->qwen4_graph.vis_spans = NULL;
@@ -86435,6 +86557,7 @@ void ds4_session_rewind(ds4_session *s, int pos) {
          * under depth 3); anything else resets the recurrent state and the
          * kept tokens are replayed on the next eval */
         ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+        uint32_t prior_mtp_pos = g->mtp_pos;
         int logit_row = -1;
         if (s->qwen4_verify_logits) {
             if (g->snap_valid && g->snap_pos == (uint32_t)pos && qwen4_graph_state_copy(g, false))
@@ -86457,6 +86580,10 @@ void ds4_session_rewind(ds4_session *s, int pos) {
         /* Qwen eval replays the kept transcript if reset left the graph behind. */
         state_ok = true;
         s->qwen4_rewound = logit_row < 0;
+        if (ds4_freeze_dir() && s->freeze_request_id)
+            fprintf(stderr, "FREEZE_REWIND pid=%d nonce=%llu from=%d to=%d logit_row=%d mtp_before=%u mtp_after=%u generated=%llu\n",
+                getpid(), (unsigned long long)s->freeze_nonce, s->checkpoint.len, pos, logit_row,
+                prior_mtp_pos, g->mtp_pos, (unsigned long long)s->freeze_generated);
     }
 #endif
     if (s->checkpoint_valid && ds4_session_is_glm(s)) {

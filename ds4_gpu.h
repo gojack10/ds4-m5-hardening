@@ -181,6 +181,21 @@ int ds4_gpu_synchronize(void);
  * Requires DS4_FREEZE_DIR; returns submitted count after checked full completion. */
 uint64_t ds4_gpu_freeze(int paused);
 
+/* Terminal owner-thread boundary, separate from retained-request freeze.
+ * Caller must serialize request admission and finish CPU request cleanup first.
+ * Returns 1 only for a currently clean held receipt; unknown/OFF denies. */
+typedef struct {
+    uint64_t ticket, submitted, completed, outstanding;
+    uint64_t keepalive_submitted, keepalive_completed, keepalive_parked;
+    int closed, clean, failed;
+} ds4_terminal_receipt;
+int ds4_gpu_terminal_close(uint64_t ticket, ds4_terminal_receipt *receipt);
+int ds4_gpu_terminal_status(uint64_t ticket, ds4_terminal_receipt *receipt);
+int ds4_gpu_terminal_release(uint64_t ticket);
+/* Atomic retained-pause -> irreversible cancelled hold. Never opens admission. */
+int ds4_gpu_freeze_retire(uint64_t ticket);
+int ds4_gpu_freeze_retired_status(uint64_t ticket, ds4_terminal_receipt *receipt);
+
 int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size);
 int ds4_gpu_set_model_fd(int fd);
 int ds4_gpu_set_model_fd_for_map(int fd, const void *model_map);

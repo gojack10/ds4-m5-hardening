@@ -67,15 +67,27 @@ static NSMutableArray<id<MTLCommandBuffer>> *g_freeze_cbs;
 static bool g_freeze_paused;
 static uint64_t g_freeze_submitted, g_freeze_completed, g_freeze_blocked;
 static double g_freeze_gpu_end;
+static bool g_terminal_closed, g_terminal_failed;
+static uint64_t g_retired_pause_ticket;
+static uint64_t g_terminal_ticket, g_terminal_last_ticket;
+static uint64_t g_keepalive_submitted, g_keepalive_completed, g_keepalive_parked;
+static char g_freeze_id_key, g_freeze_keepalive_key;
 
 static void ds4_freeze_reap(void) {
     for (NSUInteger i = g_freeze_cbs.count; i > 0; i--) {
         id<MTLCommandBuffer> cb = g_freeze_cbs[i - 1];
         if (cb.status == MTLCommandBufferStatusError || cb.error) {
             fprintf(stderr, "FREEZE_FAILURE GPU error: %s\n", cb.error.description.UTF8String);
-            abort();
+            if (!g_terminal_closed) abort(); /* existing pause contract */
+            g_terminal_failed = true;
+            continue;
         }
         if (cb.status == MTLCommandBufferStatusCompleted) {
+            uint64_t seq = [objc_getAssociatedObject(cb, &g_freeze_id_key) unsignedLongLongValue];
+            bool keepalive = [objc_getAssociatedObject(cb, &g_freeze_keepalive_key) boolValue];
+            if (keepalive) g_keepalive_completed++;
+            fprintf(stderr, "FREEZE_BUFFER complete=%llu keepalive=%d status=%lu error=0\n",
+                    (unsigned long long)seq, keepalive, (unsigned long)cb.status);
             if (cb.GPUEndTime > g_freeze_gpu_end) g_freeze_gpu_end = cb.GPUEndTime;
             g_freeze_completed++;
             [g_freeze_cbs removeObjectAtIndex:i - 1];
@@ -83,9 +95,9 @@ static void ds4_freeze_reap(void) {
     }
 }
 
-static void ds4_freeze_commit(id<MTLCommandBuffer> cb) {
+static int ds4_freeze_commit_kind(id<MTLCommandBuffer> cb, bool keepalive) {
     const char *dir = getenv("DS4_FREEZE_DIR");
-    if (!dir || !*dir) { [cb commit]; return; }
+    if (!dir || !*dir) { [cb commit]; return 1; }
     pthread_mutex_lock(&g_freeze_mu);
     if (g_freeze_paused) {
         g_freeze_blocked++;
@@ -93,12 +105,35 @@ static void ds4_freeze_commit(id<MTLCommandBuffer> cb) {
                 (unsigned long long)g_freeze_blocked, (unsigned long long)g_freeze_submitted);
     }
     while (g_freeze_paused) pthread_cond_wait(&g_freeze_cv, &g_freeze_mu);
+    /* Check after the pause wait too: terminal close may win the resume race.
+     * Intentional periodic producers park atomically with admission; discarded
+     * uncommitted buffers are never waited or counted as completed work. */
+    if (g_terminal_closed) {
+        if (keepalive) g_keepalive_parked++;
+        else {
+            g_terminal_failed = true;
+            fprintf(stderr, "TERMINAL_DENIED submission after close ticket=%llu; receipt poisoned, restart required\n",
+                    (unsigned long long)g_terminal_ticket);
+        }
+        pthread_mutex_unlock(&g_freeze_mu);
+        return 0;
+    }
     ds4_freeze_reap();
     if (!g_freeze_cbs) g_freeze_cbs = [NSMutableArray new];
+    if (!cb) { pthread_mutex_unlock(&g_freeze_mu); abort(); }
     [g_freeze_cbs addObject:cb];
+    uint64_t seq = ++g_freeze_submitted;
+    objc_setAssociatedObject(cb, &g_freeze_id_key, @(seq), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(cb, &g_freeze_keepalive_key, @(keepalive), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (keepalive) g_keepalive_submitted++;
+    fprintf(stderr, "FREEZE_BUFFER submit=%llu keepalive=%d\n", (unsigned long long)seq, keepalive);
     [cb commit];
-    g_freeze_submitted++;
     pthread_mutex_unlock(&g_freeze_mu);
+    return 1;
+}
+
+static int ds4_freeze_commit(id<MTLCommandBuffer> cb) {
+    return ds4_freeze_commit_kind(cb, false);
 }
 
 /* ---- Encoder timeline diagnostic (DS4_METAL_ENCODER_TIMELINE=<file>) ----
@@ -1646,7 +1681,7 @@ static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, con
     if (!owned) return 1;
 
     const double t_commit = ds4_gpu_now_ms();
-    ds4_freeze_commit(cb);
+    if (!ds4_freeze_commit(cb)) return 0;
     int ok = ds4_gpu_wait_pending_command_buffers(label);
     if (!ds4_gpu_wait_command_buffer(cb, label)) {
         ok = 0;
@@ -3067,7 +3102,7 @@ static int ds4_gpu_warm_model_views(void) {
     }
     ds4_gpu_end_compute_encoder(cb, enc);
 
-    ds4_freeze_commit(cb);
+    if (!ds4_freeze_commit(cb)) return 0;
     [cb waitUntilCompleted];
 
     if (cb.status == MTLCommandBufferStatusError) {
@@ -9298,7 +9333,7 @@ int ds4_gpu_test_mxfp4_down_half_lut(uint16_t *legacy_bits,
         [enc dispatchThreadgroups:MTLSizeMake((count + 255u) / 256u, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
         [enc endEncoding];
-        ds4_freeze_commit(cb);
+        if (!ds4_freeze_commit(cb)) return 0;
         if (!ds4_gpu_wait_command_buffer(cb, "MXFP4 half-LUT raw-bit test")) {
             return 0;
         }
@@ -9629,7 +9664,7 @@ int ds4_gpu_flush_commands(void) {
     id<MTLCommandBuffer> cb = g_batch_cb;
     g_batch_cb = nil;
     g_batch_has_work = NO;
-    ds4_freeze_commit(cb);
+    if (!ds4_freeze_commit(cb)) return 0;
     [g_pending_cbs addObject:cb];
     ds4_gpu_stream_expert_cache_note_batch_committed();
 
@@ -10255,7 +10290,7 @@ int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *
         id<MTLCommandBuffer> cb = g_batch_cb;
         g_batch_cb = nil;
         g_batch_has_work = NO;
-        ds4_freeze_commit(cb);
+        if (!ds4_freeze_commit(cb)) return 0;
         ds4_gpu_stream_expert_cache_note_batch_committed();
 
         const char *what = label ? label : "selected-id overlap";
@@ -10653,8 +10688,7 @@ static void *ds4_gpu_tp_keepalive_thread(void *arg) {
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)ka_tgs, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
-            ds4_freeze_commit(cb);
-            [cb waitUntilCompleted];
+            if (ds4_freeze_commit_kind(cb, true)) [cb waitUntilCompleted];
         }
     }
     return NULL;
@@ -11418,7 +11452,7 @@ int ds4_gpu_warm_command_queue(void) {
         [enc setBytes:&iters length:sizeof(iters) atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc endEncoding];
-        ds4_freeze_commit(cb);
+        if (!ds4_freeze_commit(cb)) return 0;
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return 0;
     }
@@ -11457,7 +11491,7 @@ static void *ds4_gpu_queue_keepalive_thread(void *arg) {
             [enc setBytes:&iters length:sizeof(iters) atIndex:1];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
-            ds4_freeze_commit(cb);
+            (void)ds4_freeze_commit_kind(cb, true);
         }
         for (uint64_t slept = 0; slept < period_ms && !g_queue_keepalive_stop; slept += 50)
             usleep(50000);
@@ -11526,7 +11560,7 @@ static int ds4_gpu_signal_batch_and_wait_event(const char *label) {
         const uint64_t value = ++g_selected_readback_event_value;
         [cb encodeSignalEvent:g_selected_readback_event value:value];
         g_batch_has_work = YES;
-        ds4_freeze_commit(cb);
+        if (!ds4_freeze_commit(cb)) return 0;
         ds4_gpu_stream_expert_cache_note_batch_committed();
 
         const BOOL signaled = [g_selected_readback_event waitUntilSignaledValue:value timeoutMS:60000];
@@ -11648,7 +11682,7 @@ static void qwen4_batch_release_scratch(void);
 
 uint64_t ds4_gpu_freeze(int paused) {
     const char *dir = getenv("DS4_FREEZE_DIR");
-    if (!dir || !*dir) abort();
+    if (!dir || !*dir || g_terminal_closed || g_terminal_failed) abort();
     if (paused && !ds4_gpu_synchronize()) abort();
     pthread_mutex_lock(&g_freeze_mu);
     if (paused) {
@@ -11672,6 +11706,104 @@ uint64_t ds4_gpu_freeze(int paused) {
     return submitted;
 }
 
+/* Called only by the idle serial owner, never by a live pause stack. */
+static int ds4_terminal_snapshot(uint64_t ticket, ds4_terminal_receipt *r) {
+    *r = (ds4_terminal_receipt){
+        .ticket = g_terminal_ticket, .submitted = g_freeze_submitted,
+        .completed = g_freeze_completed, .outstanding = g_freeze_cbs.count,
+        .keepalive_submitted = g_keepalive_submitted,
+        .keepalive_completed = g_keepalive_completed, .keepalive_parked = g_keepalive_parked,
+        .closed = g_terminal_closed, .failed = g_terminal_failed};
+    r->clean = g_initialized && g_terminal_closed && !g_terminal_failed && !g_freeze_paused &&
+        !g_batch_cb && !r->outstanding && r->submitted == r->completed &&
+        r->keepalive_submitted == r->keepalive_completed;
+    return ticket && ticket == r->ticket && r->clean;
+}
+
+int ds4_gpu_freeze_retire(uint64_t ticket) {
+    pthread_mutex_lock(&g_freeze_mu);
+    if (!ticket || !g_freeze_paused || g_retired_pause_ticket) {
+        pthread_mutex_unlock(&g_freeze_mu);
+        return 0;
+    }
+    int ok = g_initialized && !g_terminal_closed &&
+        !g_terminal_failed && !g_retired_pause_ticket && !g_batch_cb &&
+        !ds4_gpu_kv_norm_task_pending() && !g_freeze_cbs.count &&
+        g_freeze_submitted == g_freeze_completed;
+    /* Cancellation never reopens, even if the old receipt became uncertain. */
+    g_terminal_closed = true;
+    g_terminal_failed |= !ok;
+    g_retired_pause_ticket = ticket;
+    g_freeze_paused = false;
+    pthread_cond_broadcast(&g_freeze_cv); /* keepalive wakes into terminal parking */
+    fprintf(stderr, "RETIRE_GPU hold=%llu clean=%d submitted=%llu completed=%llu\n",
+        (unsigned long long)ticket, ok, (unsigned long long)g_freeze_submitted,
+        (unsigned long long)g_freeze_completed);
+    pthread_mutex_unlock(&g_freeze_mu);
+    return ok;
+}
+
+int ds4_gpu_freeze_retired_status(uint64_t ticket, ds4_terminal_receipt *r) {
+    pthread_mutex_lock(&g_freeze_mu);
+    (void)ds4_terminal_snapshot(g_terminal_ticket, r);
+    r->ticket = g_retired_pause_ticket;
+    int ok = ticket && ticket == g_retired_pause_ticket && r->clean &&
+        !ds4_gpu_kv_norm_task_pending();
+    pthread_mutex_unlock(&g_freeze_mu);
+    return ok;
+}
+
+int ds4_gpu_terminal_status(uint64_t ticket, ds4_terminal_receipt *r) {
+    pthread_mutex_lock(&g_freeze_mu);
+    int ok = !g_retired_pause_ticket && ds4_terminal_snapshot(ticket, r);
+    pthread_mutex_unlock(&g_freeze_mu);
+    return ok;
+}
+
+int ds4_gpu_terminal_close(uint64_t ticket, ds4_terminal_receipt *r) {
+    const char *dir = getenv("DS4_FREEZE_DIR");
+    pthread_mutex_lock(&g_freeze_mu);
+    *r = (ds4_terminal_receipt){0};
+    if (!dir || !*dir || !g_initialized || !ticket || ticket <= g_terminal_last_ticket ||
+        g_freeze_paused || g_terminal_closed || g_terminal_failed || g_tp_split_world != 1) {
+        pthread_mutex_unlock(&g_freeze_mu);
+        return 0;
+    }
+    g_terminal_ticket = g_terminal_last_ticket = ticket;
+    g_terminal_closed = true; /* same mutex as registration, including keepalive */
+    fprintf(stderr, "TERMINAL_GPU close=%llu submitted=%llu\n",
+            (unsigned long long)ticket, (unsigned long long)g_freeze_submitted);
+    /* Unsubmitted owner work is not a drain. Do not flush after closing. */
+    if (g_batch_cb || ds4_gpu_kv_norm_task_pending()) g_terminal_failed = true;
+    double deadline = ds4_gpu_now_ms() + 5000.0;
+    do {
+        ds4_freeze_reap();
+        if (!g_freeze_cbs.count || g_terminal_failed) break;
+        if (ds4_gpu_now_ms() >= deadline) { g_terminal_failed = true; break; }
+        pthread_mutex_unlock(&g_freeze_mu);
+        usleep(1000);
+        pthread_mutex_lock(&g_freeze_mu);
+    } while (1);
+    int ok = ds4_terminal_snapshot(ticket, r);
+    fprintf(stderr, "TERMINAL_GPU receipt=%llu clean=%d submitted=%llu completed=%llu outstanding=%llu\n",
+            (unsigned long long)ticket, ok, (unsigned long long)r->submitted,
+            (unsigned long long)r->completed, (unsigned long long)r->outstanding);
+    pthread_mutex_unlock(&g_freeze_mu);
+    return ok;
+}
+
+int ds4_gpu_terminal_release(uint64_t ticket) {
+    ds4_terminal_receipt r;
+    pthread_mutex_lock(&g_freeze_mu);
+    int ok = !g_retired_pause_ticket && ds4_terminal_snapshot(ticket, &r);
+    if (ok) {
+        fprintf(stderr, "TERMINAL_GPU release=%llu\n", (unsigned long long)ticket);
+        g_terminal_closed = false; /* ticket is consumed forever */
+    }
+    pthread_mutex_unlock(&g_freeze_mu);
+    return ok;
+}
+
 void ds4_gpu_cleanup(void) {
     if (!g_initialized) return;
     ds4_gpu_queue_keepalive_stop_thread();
@@ -11681,8 +11813,9 @@ void ds4_gpu_cleanup(void) {
         ds4_gpu_parallel_ffn_reset_state(YES);
         if (g_batch_cb) {
             ds4_gpu_close_batch_encoder();
-            ds4_freeze_commit(g_batch_cb);
-            [g_batch_cb waitUntilCompleted];
+            /* Clean empty teardown must not manufacture a denied submission. */
+            if ((!g_terminal_closed || g_batch_has_work) && ds4_freeze_commit(g_batch_cb))
+                [g_batch_cb waitUntilCompleted];
             g_batch_cb = nil;
             if (g_stream_expert_cache_batch_seq > g_stream_expert_cache_done_seq) {
                 g_stream_expert_cache_done_seq = g_stream_expert_cache_batch_seq;
@@ -12031,7 +12164,11 @@ void ds4_gpu_cleanup(void) {
         g_library = nil;
         g_queue = nil;
         g_device = nil;
+        pthread_mutex_lock(&g_freeze_mu);
         g_initialized = 0;
+        /* Execution identity ends here; an old hold cannot survive re-init. */
+        if (g_terminal_closed) g_terminal_failed = true;
+        pthread_mutex_unlock(&g_freeze_mu);
     }
 }
 
@@ -39341,7 +39478,7 @@ int ds4_gpu_glm_routed_moe_one_tensor(
             const int resident_owned = owned;
             if (owned) {
                 resident_cb = cb;
-                ds4_freeze_commit(resident_cb);
+                if (!ds4_freeze_commit(resident_cb)) return 0;
                 cb = nil;
             } else {
                 ok = ds4_gpu_flush_commands();
