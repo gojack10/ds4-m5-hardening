@@ -11706,8 +11706,13 @@ uint64_t ds4_gpu_freeze(int paused) {
     return submitted;
 }
 
-/* Called only by the idle serial owner, never by a live pause stack. */
+/* SSD readers do not submit Metal themselves, but an unfinished read/install
+ * is still deferred owner work. Never turn counter equality into a clean grant. */
+static bool ds4_terminal_owner_work_pending(void);
+
+/* Called only by the serial owner with submission admission locked. */
 static int ds4_terminal_snapshot(uint64_t ticket, ds4_terminal_receipt *r) {
+    if (g_terminal_closed && ds4_terminal_owner_work_pending()) g_terminal_failed = true;
     *r = (ds4_terminal_receipt){
         .ticket = g_terminal_ticket, .submitted = g_freeze_submitted,
         .completed = g_freeze_completed, .outstanding = g_freeze_cbs.count,
@@ -11727,8 +11732,8 @@ int ds4_gpu_freeze_retire(uint64_t ticket) {
         return 0;
     }
     int ok = g_initialized && !g_terminal_closed &&
-        !g_terminal_failed && !g_retired_pause_ticket && !g_batch_cb &&
-        !ds4_gpu_kv_norm_task_pending() && !g_freeze_cbs.count &&
+        !g_terminal_failed && !g_retired_pause_ticket &&
+        !ds4_terminal_owner_work_pending() && !g_freeze_cbs.count &&
         g_freeze_submitted == g_freeze_completed;
     /* Cancellation never reopens, even if the old receipt became uncertain. */
     g_terminal_closed = true;
@@ -11774,7 +11779,7 @@ int ds4_gpu_terminal_close(uint64_t ticket, ds4_terminal_receipt *r) {
     fprintf(stderr, "TERMINAL_GPU close=%llu submitted=%llu\n",
             (unsigned long long)ticket, (unsigned long long)g_freeze_submitted);
     /* Unsubmitted owner work is not a drain. Do not flush after closing. */
-    if (g_batch_cb || ds4_gpu_kv_norm_task_pending()) g_terminal_failed = true;
+    if (ds4_terminal_owner_work_pending()) g_terminal_failed = true;
     double deadline = ds4_gpu_now_ms() + 5000.0;
     do {
         ds4_freeze_reap();
@@ -13868,6 +13873,17 @@ static int ds4_gpu_stream_expert_pread_pool_wait(void) {
     }
     pthread_mutex_unlock(&g_stream_expert_pread_pool_mutex);
     return 1;
+}
+
+static bool ds4_terminal_owner_work_pending(void) {
+    pthread_mutex_lock(&g_stream_expert_pread_pool_mutex);
+    bool reading = g_stream_expert_pread_pool_remaining_workers != 0 ||
+        g_stream_expert_pread_pool_tasks != NULL;
+    pthread_mutex_unlock(&g_stream_expert_pread_pool_mutex);
+    /* Only the serial owner mutates the install/batch state. Pread workers
+     * only fill their buffers and signal done; keepalive uses g_freeze_mu. */
+    return reading || g_stream_expert_pending_load.active || g_batch_cb ||
+        g_parallel_q8_pending || ds4_gpu_kv_norm_task_pending();
 }
 
 static int ds4_gpu_stream_expert_pread_pool_dispatch(

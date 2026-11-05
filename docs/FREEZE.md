@@ -67,13 +67,13 @@ the fingerprint. `FREEZE_PREFILL` and `FREEZE_RESET` show whether input ranges r
 **No automatic timeout, cancellation, or SIGTERM resume:** after ACK a borrower
 may own the GPU. Silently reopening on a timeout/disconnect would violate that
 lease. The controller must drain its borrower even on error. It can then return
-the matching resume ticket, or explicitly retire a supported cancelled Qwen hold
+the matching resume ticket, or explicitly retire a supported cancelled hold
 as below. Neither a disconnect nor SIGTERM issues either command automatically.
 A lost controller can strand an intentionally closed gate; recover explicitly,
 never SIGKILL or shorten launchd/proxy drain timeouts. This is an opt-in capability,
 not an unattended crash-recovering coordinator. It does not unload model memory.
 
-## Qwen serial MTP progress (isolated qualification)
+## Native token progress (Qwen qualified; V4.1 candidate)
 
 With the gate enabled and a bound request, the engine emits `FREEZE_BIND`
 (PID/request nonce/session/request ID) and `FREEZE_TOKEN` from the common Qwen
@@ -81,7 +81,9 @@ speculative-cycle return, **before HTTP buffering or token pruning**. Each token
 record carries PID, nonce, session, strictly increasing `ordinal`, one-based
 committed `position`, token ID, last consumed native `resume_ticket` (0 before
 first resume), and an engine monotonic diagnostic time. Unverified predictions
-are not records. Native ordinals count successfully returned cycle tokens,
+are not records. The candidate also emits from successful serial V4.1 scalar
+evaluation after advancing its checkpoint, not sampling, prompt sync or HTTP.
+Native ordinals count successfully returned cycle/evaluation tokens,
 including ones the caller might subsequently discard; they never rewind.
 `FREEZE_REWIND` records actual position and predictor rollback.
 
@@ -99,13 +101,8 @@ are insufficient. Missing telemetry or unqualified paths remain ineligible.
 Only cooperative **between-cycle** holds are provided. A pause arriving during
 verify/draft/snapshot work waits until it returns; it does not interrupt a kernel
 or park halfway through a mutation. Retirement uses the same boundary, before
-another cycle. `tests/test_mtp_request.c` exercises the real `glm_mtp=true` engine
-with production 500000 context capacity/YaRN2 and natural accept/reject, explicit
-snapshot rewind, OFF/unpaused/held equality and independent negative processes.
-The research controller additionally launches the actual private `ds4-server
---mtp` loopback path. See `/Users/jack/research/bend/ds4-mtp-qualification-2026-09-25.md`
-for the actual outcome and exact tested/excluded modes; source availability does
-not by itself qualify every MTP path or authorize deployment.
+another cycle.
+
 
 ## Terminal close/drain (idle serial owner)
 
@@ -119,8 +116,12 @@ fence alone is never a receipt.
 
 At startup the private directory receives `terminal-engine` JSON: `pid`, an
 opaque decimal-string `engine` incarnation, and `supported` (exactly 0/1).
-Support is limited to non-batched, single-session Metal Qwen3.8/V4.1 without
-TP/distributed or SSD streaming. All other/unknown states deny. No separate
+Candidate support is limited to non-batched, single-session Metal Qwen3.8/V4.1
+without TP/distributed; SSD is admitted only for V4.1. All other/unknown states
+deny. SSD pending expert reads/install, deferred KV and parallel Q8 work deny
+terminal/retirement snapshots even when Metal counts balance. Reader tasks only
+fill buffers and signal completion; the serial owner alone installs/submits.
+These guards have model-free fault-injection evidence, not full SSD qualification. No separate
 control thread is created; the opted-in idle worker polls at 10 ms.
 
 Atomically publish a private regular `terminal` file:
@@ -187,22 +188,17 @@ extensions, or a crash-recovering coordinator. No timeout, disconnect,
 cancellation or SIGTERM automatically resumes either kind of hold. Idle terminal
 close does not dispose of a retained request; use the separate protocol below.
 
-Build model-free checks with `make tests/test_terminal_metal`. With other engines
-absent, `uv run python tests/qualify_terminal.py /absolute/new/artifact-directory`
-acquires the shared `/tmp/gpu-lease.lock`, qualifies real keepalive/tail buffers,
-denial/poison, stale tickets, held teardown and existing native pause/resume.
-An optional GGUF argument additionally runs the same real serial engine request
-OFF and parked at prefill/decode, checking equal output tokens and unchanged
-retained fingerprints. This is direct engine testing, **not** a production HTTP
-or proxy integration trial. The harness never signals children or services; it
-refuses a resident engine and retains the lease if a child stalls.
+## Cancelled held request (post-unwind receipt)
 
-## Cancelled held Qwen request (post-unwind receipt)
-
-Only the pinned single serial Metal **Qwen text** path supports this retirement.
-V4.1 retirement is denied: its unwind can run a pending output head. Terminal
-`supported=1` is not a retirement capability assertion. No TP/distributed, SSD,
-batched or multimodal retirement is qualified. The host must retain its outer
+The pinned Qwen text retirement remains the previously qualified path. This
+candidate also implements serial V4.1 retirement: prefill consumes the boundary's
+retirement return, suppresses further chunks/callbacks and bypasses its pending
+output head. Encoder residency is released, and the incomplete checkpoint is
+invalidated rather than made reusable. Any accidental unwind submission still
+hits the closed native gate and poisons the receipt. Actual V4.1 model-stack
+unwind, including SSD, is NOT yet qualified. Terminal `supported=1` is source
+capability, never a qualification certificate. No TP/distributed, batched or
+multimodal retirement is qualified. The host must retain its outer
 reservation and stop/drain every borrower before sending this command.
 
 The live `ack` now includes a random decimal-string request `nonce`, retained for
@@ -215,8 +211,8 @@ PID NONCE SAVED_PAUSE_TICKET REQUEST_ID
 
 The held loop checks all four fields, before checking resume. A match converts
 the native pause to an **irreversible closed hold**, without an intervening
-reopen. Keepalive wakes only into intentional terminal parking. Qwen prefill or
-decode returns to its owning serial worker without ordinary cancellation's
+reopen. Keepalive wakes only into intentional terminal parking. Serial prefill or
+decode returns to its owning worker without ordinary cancellation's
 rewind/re-prefill. Invalid identity/ticket does not unwind or acknowledge.
 Never intentionally send competing resume and retire actions: host sequencing
 owns that race. No resume, terminal release, or reused retire can reopen a
@@ -246,16 +242,3 @@ tombstones its ticket. A fresh status is health evidence, not a second retiremen
 or compute grant. Retired session/cache allocations may remain pinned: no new
 request admission is permitted, and final resource release must itself not
 submit. Unknown cleanup retains the global reservation.
-
-`tests/test_retire_request.c` exercises real Qwen prefill/decode stack return,
-wrong/consumed native ticket denial, poisoned and unsubmitted cleanup states.
-The external controller in `two-gaps-work/qualify.py` (research workspace) drives
-identity/replay/status checks and audits individual Metal completions. This is
-direct-engine evidence, not HTTP disconnect or proxy qualification.
-
-`make test-freeze-control` checks the parsers, default-OFF, directory and file safety.
-Live acceptance must additionally check stale-ticket refusal, real keepalive
-blocking, equal counters, retained prompt ranges, correct output and subsequent
-inference through production proxy wiring. Default-OFF live checks must include
-ordinary generation, cache reuse and tool turns. Do not launch a second model
-instance for these checks.

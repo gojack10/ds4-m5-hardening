@@ -44533,10 +44533,9 @@ static bool sample_build_probabilities(
         finite++;
         if (logits[i] > max_logit) max_logit = logits[i];
     }
-    if (finite == 0) {
-        probs[sample_argmax(logits, n_vocab)] = 1.0f;
-        return true;
-    }
+    /* Invalid inference output is not a categorical distribution. Do not turn
+     * it into a fabricated token that can then feed back into the model. */
+    if (finite == 0) return false;
 
     float full_sum = 0.0f;
     float heap_sum = 0.0f;
@@ -44790,7 +44789,7 @@ static int sample_full_vocab(
             best = (int)i;
         }
     }
-    if (finite == 0) return sample_argmax(logits, n_vocab);
+    if (finite == 0) return -1;
 
     int fast_token = best;
     if (top_p < 1.0f &&
@@ -44974,7 +44973,7 @@ static int sample_top_p_min_p(
         vals[j] = v;
         ids[j] = (int)i;
     }
-    if (n == 0) return sample_argmax(logits, n_vocab);
+    if (n == 0) return -1;
 
     float probs[1024];
     const float max_logit = vals[0];
@@ -75432,6 +75431,8 @@ static int ds4_session_qwen4_spec_cycle_impl(ds4_session *s, int first_token, fl
     return 1;
 }
 
+static void ds4_session_freeze_tokens(ds4_session *s, const int *tokens, int n);
+
 /* Engine-origin committed-cycle progress, BEFORE server buffering/pruning.
  * Ordinals never rewind; positions may. A host maps the saved resume ticket to
  * its run and must reject every ordinal at/below the pause high-water. Draft
@@ -75441,15 +75442,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
                                         int *accepted, int accepted_cap, char *err, size_t errlen) {
     int n = ds4_session_qwen4_spec_cycle_impl(s, first_token, temperature, top_k,
                 top_p, min_p, rng, exact_sampling, accepted, accepted_cap, err, errlen);
-    if (ds4_freeze_dir() && s->freeze_request_id && n > 0) {
-        for (int i = 0; i < n; i++) {
-            if (s->freeze_generated == UINT64_MAX) abort();
-            fprintf(stderr, "FREEZE_TOKEN pid=%d nonce=%llu session=%p ordinal=%llu position=%d token=%d resume_ticket=%llu t=%.9f\n",
-                    getpid(), (unsigned long long)s->freeze_nonce, (void *)s,
-                    (unsigned long long)++s->freeze_generated, s->checkpoint.len - n + i + 1,
-                    accepted[i], (unsigned long long)s->freeze_resume_ticket, now_sec());
-        }
-    }
+    ds4_session_freeze_tokens(s, accepted, n);
     return n;
 }
 #endif
@@ -76444,6 +76437,21 @@ static uint64_t freeze_state_hash(ds4_session *s) {
 }
 #endif
 
+#ifndef DS4_NO_GPU
+/* Successful native evaluations only: no prompt-sync, drafts or HTTP bytes.
+ * A V4.1 eval commits one input token, just as a Qwen cycle commits n tokens. */
+static void ds4_session_freeze_tokens(ds4_session *s, const int *tokens, int n) {
+    if (!ds4_freeze_dir() || !s->freeze_request_id) return;
+    for (int i = 0; i < n; i++) {
+        if (s->freeze_generated == UINT64_MAX) abort();
+        fprintf(stderr, "FREEZE_TOKEN pid=%d nonce=%llu session=%p ordinal=%llu position=%d token=%d resume_ticket=%llu t=%.9f\n",
+                getpid(), (unsigned long long)s->freeze_nonce, (void *)s,
+                (unsigned long long)++s->freeze_generated, s->checkpoint.len - n + i + 1,
+                tokens[i], (unsigned long long)s->freeze_resume_ticket, now_sec());
+    }
+}
+#endif
+
 void ds4_session_set_freeze_request(ds4_session *s, const char *request_id) {
     if (request_id && s->retire_ticket) abort(); /* retired session is never reusable */
     s->freeze_request_id = request_id;
@@ -76549,9 +76557,9 @@ bool ds4_session_freeze_boundary(ds4_session *s, const char *phase) {
     for (;;) {
         uint64_t retire_pid, nonce, retire;
         char *retire_request;
-        /* Qwen serial text only: V4.1 unwinding can run a pending output head. */
-        if (ds4_session_is_qwen4(s) &&
-            ds4_freeze_read(dir, "retire", text, sizeof(text)) &&
+        /* Both serial text owners return without replay or a pending head.
+         * Any accidental unwind submission poisons the post-unwind receipt. */
+        if (ds4_freeze_read(dir, "retire", text, sizeof(text)) &&
             ds4_retire_parse(text, &retire_pid, &nonce, &retire, &retire_request) &&
             retire_pid == pid && nonce == s->freeze_nonce && retire == ticket &&
             !strcmp(retire_request, s->freeze_request_id)) {
@@ -76822,12 +76830,23 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             decoder_pending = defer_decoder;
             pending_logits = true;
             s->checkpoint_valid = false;
-            if (!decoder_pending && i < prompt->len)
-                ds4_session_freeze_boundary(s, "prefill");
+            if (!decoder_pending && i < prompt->len &&
+                ds4_session_freeze_boundary(s, "prefill")) {
+                interrupted = true;
+                break; /* no progress callback or next prefill chunk on retirement */
+            }
             if (s->progress)
                 s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
         ds41_encoder_release(g, &e->model, &encoder);
+        if (s->retire_ticket) {
+            /* The saved prefix lacks logits. It is retired, never reusable:
+             * do NOT run ordinary cancellation's pending output head. */
+            s->checkpoint_valid = false;
+            g->valid = false;
+            snprintf(err, errlen, "held request retired");
+            return DS4_SESSION_SYNC_INTERRUPTED;
+        }
         if (decoder_pending) {
             s->checkpoint_valid = false;
             g->valid = false;
@@ -78696,6 +78715,8 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
         }
         token_vec_push(&s->checkpoint, token);
         s->checkpoint_valid = true;
+        if (!s->distributed && !s->sync_image_count && s->ds41_graph.tp_world == 1)
+            ds4_session_freeze_tokens(s, &token, 1);
         return 0;
     }
 #endif

@@ -7259,6 +7259,7 @@ static bool http_response(int fd, bool enable_cors, int code, const char *type, 
                          code == 400 ? "Bad Request" :
                          code == 404 ? "Not Found" :
                          code == 409 ? "Conflict" :
+                         code == 422 ? "Unprocessable Content" :
                          code == 500 ? "Internal Server Error" : "Error";
     const size_t body_len = body ? strlen(body) : 0;
     buf h = {0};
@@ -12941,6 +12942,8 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
     *last_completion = completion;
 }
 
+#include "ds4_reasoning_guard.h"
+
 typedef struct {
     bool inside;
     char tail[8]; /* Long enough for "</think>". */
@@ -14933,6 +14936,9 @@ decode_again:
     double last_decode_log_t = decode_t0;
     int last_decode_log_completion = 0;
     thinking_state thinking = thinking_state_from_prompt(&j->req);
+    ds4_reasoning_guard reasoning_guard = {0};
+    bool reasoning_runaway = false;
+    bool guard_tool_span = false;
     const bool thinking_gates_tool_markers = ds4_think_mode_enabled(j->req.think_mode);
     bool tool_scan_waiting_for_think_close =
         thinking_gates_tool_markers && thinking.inside;
@@ -14991,7 +14997,7 @@ decode_again:
                                top_p, min_p, &rng);
         if (token < 0) {
             finish = "error";
-            snprintf(err, sizeof(err), "failed to select a non-EOS token");
+            snprintf(err, sizeof(err), "failed to select a token (no valid sampling logits)");
             break;
         }
         if (ds4_token_is_stop_for_think_mode(s->engine,
@@ -15096,6 +15102,28 @@ decode_again:
                     }
                     dsml_decode_tracker_update(&dsml_tracker, text.ptr, text.len);
                 }
+            }
+
+            /* A tool marker in unclosed reasoning may be a quoted example or
+             * an actual invocation. Exempt either: never cut an argument into
+             * a seemingly valid tool call. The ordinary parser owns that span. */
+            size_t guard_scan = text.len > piece_len + 80 ? text.len - piece_len - 80 : 0;
+            if (find_any_tool_start(text.ptr + guard_scan)) guard_tool_span = true;
+            int loop_period = reasoning_guard_feed(&reasoning_guard, token, piece, piece_len,
+                j->req.kind == REQ_CHAT &&
+                j->req.model_syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41 &&
+                was_thinking && thinking.inside,
+                guard_tool_span || dsml_decode_state_is_tool(dsml_tracker.decode));
+            if (loop_period) {
+                reasoning_runaway = true;
+                finish = "error";
+                snprintf(err, sizeof(err),
+                    "reasoning_repetition: exact period=%d tokens, at least 512 tokens and 128 cycles; generation aborted (not a completed answer/tool call)",
+                    loop_period);
+                trace_event(s, trace_id, "%s ordinal=%d", err, completion + recovery_completion);
+                free(piece);
+                stop_decode = true;
+                break;
             }
 
             size_t stop_pos = 0, stop_len = 0;
@@ -15297,6 +15325,39 @@ decode_again:
         restore_clean_prompt_frontier(s, slot, j, prompt_for_sync,
                                       ctx_span, trace_id,
                                       "cancelled during generation");
+        anthropic_stream_free(&anthropic_live);
+        openai_stream_free(&openai_live);
+        responses_stream_free(&responses_live);
+        buf_free(&text);
+        ds4_tokens_free(&effective_prompt);
+        return;
+    }
+
+    if (reasoning_runaway) {
+        /* Use the existing error envelope and abort restoration, not parser
+         * recovery, synthetic stop/DONE, or model-visible tool-error retries.
+         * No generated text is parsed, published as a tool, or committed. */
+        if (j->req.stream) {
+            sse_error_event(j->fd, &j->req, err);
+        } else {
+            /* A deterministic generation failure is not a retryable 5xx. */
+            buf failure = {0};
+            buf_puts(&failure, "{\"error\":{\"message\":");
+            json_escape(&failure, err);
+            buf_puts(&failure, ",\"type\":\"generation_error\",\"code\":\"reasoning_repetition\"}}\n");
+            http_response(j->fd, s->enable_cors, 422, "application/json", failure.ptr);
+            buf_free(&failure);
+        }
+        tool_calls no_calls = {0};
+        trace_finish(s, trace_id, &j->req, "error", completion + recovery_completion,
+                     false, false, "", NULL, &no_calls, now_sec() - t0);
+        usage_record_request_complete(s, &j->req, prompt_tokens,
+                                      completion + recovery_completion, "error",
+                                      prefill_duration, now_sec() - decode_t0);
+        server_log(DS4_LOG_GENERATION, "ds4-server: chat ctx=%s gen=%d finish=error error=\"%s\"",
+                   ctx_span, completion + recovery_completion, err);
+        restore_clean_prompt_frontier(s, slot, j, prompt_for_sync,
+                                      ctx_span, trace_id, err);
         anthropic_stream_free(&anthropic_live);
         openai_stream_free(&openai_live);
         responses_stream_free(&responses_live);
@@ -17346,7 +17407,8 @@ int main(int argc, char **argv) {
 
     ds4_terminal_init(&s.terminal,
         !s.batched_mode && s.slot_count == 1 && !s.tp_leader &&
-        cfg.engine.backend == DS4_BACKEND_METAL && !cfg.engine.ssd_streaming &&
+        cfg.engine.backend == DS4_BACKEND_METAL &&
+        (!cfg.engine.ssd_streaming || ds4_engine_is_deepseek41(engine)) &&
         cfg.engine.distributed.role == DS4_DISTRIBUTED_NONE &&
         (ds4_engine_is_qwen4(engine) || ds4_engine_is_deepseek41(engine)));
 

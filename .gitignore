@@ -99,3 +99,7 @@ __pycache__/
 /tests/test_v41_cli_live
 
 tests/test_v41_server
+
+# Installed, model-specific executables and matching runtime assets.
+/ds4-server-v41-reservation
+/runtimes/
