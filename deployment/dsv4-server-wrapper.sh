@@ -17,7 +17,7 @@ export DS4_METAL_MEMORY_REPORT
 case "$desired" in
     ds41|deepseek-v4.1-flash)
         model_id="deepseek-v4.1-flash"
-        binary="$DS4_DIR/ds4-server-v41-reservation"
+        binary="$DS4_DIR/ds4-server"
         runtime="$DS4_DIR"
         model="$MODEL_DIR/DeepSeek-V4.1-Flash-1017-Q2.gguf"
         ;;
