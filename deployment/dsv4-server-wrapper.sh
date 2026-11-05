@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+
+HOME_DIR="/Users/jack"
+DS4_DIR="$HOME_DIR/ds4"
+STATE_DIR="$HOME_DIR/.dsv4"
+MODEL_DIR="$STATE_DIR/models"
+GLM_DIR="$DS4_DIR/runtimes/glm-1485eb283928"
+QWEN_DIR="$DS4_DIR/runtimes/qwen-23f9e6d99db3"
+PORT="8001"
+
+mkdir -p "$STATE_DIR"
+desired="$(tr -d ' \t\r\n' < "$STATE_DIR/desired-model")"
+: "${DS4_METAL_MEMORY_REPORT:=1}"
+export DS4_METAL_MEMORY_REPORT
+
+case "$desired" in
+    ds41|deepseek-v4.1-flash)
+        model_id="deepseek-v4.1-flash"
+        binary="$DS4_DIR/ds4-server-v41-reservation"
+        runtime="$DS4_DIR"
+        model="$MODEL_DIR/DeepSeek-V4.1-Flash-1017-Q2.gguf"
+        ;;
+    qwen|qwen3.8-flash-next)
+        model_id="qwen3.8-flash-next"
+        binary="$QWEN_DIR/ds4-server"
+        runtime="$QWEN_DIR"
+        model="$MODEL_DIR/Qwen3.8-Flash-Next-Q4.gguf"
+        ;;
+    glm|glm-5.3-flash)
+        model_id="glm-5.3-flash"
+        binary="$GLM_DIR/ds4-server"
+        runtime="$GLM_DIR"
+        model="$MODEL_DIR/GLM-5.3-Flash-Q2.gguf"
+        ;;
+    *)
+        printf 'Unknown desired DS4 model: %s\n' "$desired" >&2
+        exit 1
+        ;;
+esac
+
+if [ ! -f "$model" ]; then
+    printf 'Model weights are missing: %s\n' "$model" >&2
+    exit 1
+fi
+if [ "$model_id" = "glm-5.3-flash" ] && \
+   [ "$(/usr/bin/shasum -a 256 "$binary" | cut -d ' ' -f 1)" != "1485eb2839289b738f2fb90c6e99034a7ca7fc6e652cd881ec2266a617fcd986" ]; then
+    printf 'GLM runtime binary is not qualified\n' >&2
+    exit 1
+fi
+printf '%s\n' "$model_id" > "$STATE_DIR/active-model.intent"
+printf '[%s] starting %s on port %s\n' "$(date)" "$model_id" "$PORT" >> "$STATE_DIR/dsv4-wrapper.log"
+
+case "$model_id" in
+    deepseek-v4.1-flash)
+        export DS4_METAL_STREAMING_SLAB_RESIDENCY=1
+        export DS4_METAL_GPU_BUSY_PROFILE=1
+        export DS4_METAL_STREAMING_EXPERT_TIMING_SUMMARY=1
+        export DS4_ENGRAM_PARALLEL_DECODE=1
+        exec "$binary" --chdir "$runtime" -m "$model" \
+            --metal --ssd-streaming --power 100 \
+            --ssd-streaming-cache-experts 64GB --ctx 1000000 \
+            --dir-steering-file "$STATE_DIR/adapters/pqhaz-1017-writer.ds41dir" \
+            --dir-steering-strength 1.0 --trace "$STATE_DIR/dsv4.trace" --port "$PORT"
+        ;;
+    qwen3.8-flash-next)
+        export DS4_QWEN4_YARN_FACTOR=4
+        export DS4_QWEN4_PREFILL_CHUNK=4096
+        exec "$binary" --chdir "$runtime" -m "$model" --mtp --ctx 750000 --port "$PORT"
+        ;;
+    glm-5.3-flash)
+        unset DS4_QWEN4_YARN_FACTOR DS4_QWEN4_PREFILL_CHUNK
+        unset DS4_METAL_STREAMING_SLAB_RESIDENCY DS4_METAL_GPU_BUSY_PROFILE
+        unset DS4_METAL_STREAMING_EXPERT_TIMING_SUMMARY DS4_ENGRAM_PARALLEL_DECODE
+        exec "$binary" --chdir "$runtime" -m "$model" --metal --power 100 --ctx 500000 --port "$PORT"
+        ;;
+esac
