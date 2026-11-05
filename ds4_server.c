@@ -201,6 +201,13 @@ static void buf_printf(buf *b, const char *fmt, ...) {
     vsnprintf(b->ptr + b->len, b->cap - b->len, fmt, ap2);
     va_end(ap2);
     b->len += (size_t)n;
+    if (b->trusted) {
+        /* Keep the tracked mask defined for every appended byte.  This is
+         * the same untrusted fill buf_append performs, without allocating a
+         * temporary for the hot SSE chunk path. */
+        buf_reserve_trusted(b, b->len);
+        memset(b->trusted + b->len - (size_t)n, 0, (size_t)n);
+    }
 }
 
 static char *buf_take_masked(buf *b, unsigned char **trusted) {
@@ -25579,6 +25586,10 @@ static void test_deepseek41_live_result_order(void) {
 /* The conservative reuse rule: a prompt whose content spells a control
  * token must neither read nor write the disk cache, and its session must not
  * serve byte-prefix live reuse. */
+
+/* json_escape uses buf_printf for \uXXXX control-character escapes.  A
+ * tracked buffer must mark those bytes untrusted, even after a reallocation;
+ * pre-fill the mask with 0xff so a missing zero-fill cannot pass by luck. */
 
 static void ds4_server_unit_tests_run(void) {
     test_usage_metrics_persist();
