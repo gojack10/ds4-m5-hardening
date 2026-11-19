@@ -55,8 +55,10 @@ case "$model_id" in
     deepseek-v4.1-flash)
         export DS4_METAL_STREAMING_SLAB_RESIDENCY=1
         export DS4_PROFILE_DIR="$STATE_DIR/profile"
-        export DS4_METAL_STREAMING_EXPERT_TIMING_SUMMARY=1
         export DS4_ENGRAM_PARALLEL_DECODE=1
+        # Machine state beside the recorder; exec keeps this shell's PID, and
+        # launchd stops the logger with the engine's job.
+        "$DS4_DIR/deployment/machine-log.sh" "$$" </dev/null >/dev/null 2>&1 &
         exec "$binary" --chdir "$runtime" -m "$model" \
             --metal --ssd-streaming --power 100 \
             --ssd-streaming-cache-experts 64GB --ctx 1000000 \
