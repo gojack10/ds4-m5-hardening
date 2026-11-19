@@ -79,7 +79,7 @@ With the gate enabled and a bound request, the engine emits `FREEZE_BIND`
 (PID/request nonce/session/request ID) and `FREEZE_TOKEN` from the common Qwen
 speculative-cycle return, **before HTTP buffering or token pruning**. Each token
 record carries PID, nonce, session, strictly increasing `ordinal`, one-based
-committed `position`, token ID, last consumed native `resume_ticket` (0 before
+committed `position`, last consumed native `resume_ticket` (0 before
 first resume), and an engine monotonic diagnostic time. Unverified predictions
 are not records. The candidate also emits from successful serial V4.1 scalar
 evaluation after advancing its checkpoint, not sampling, prompt sync or HTTP.

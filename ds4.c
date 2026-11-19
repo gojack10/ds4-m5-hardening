@@ -78732,7 +78732,7 @@ static int ds4_session_qwen4_spec_cycle_impl(ds4_session *s, int first_token, fl
     return 1;
 }
 
-static void ds4_session_freeze_tokens(ds4_session *s, const int *tokens, int n);
+static void ds4_session_freeze_tokens(ds4_session *s, int n);
 
 /* Engine-origin committed-cycle progress, BEFORE server buffering/pruning.
  * Ordinals never rewind; positions may. A host maps the saved resume ticket to
@@ -78743,7 +78743,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
                                         int *accepted, int accepted_cap, char *err, size_t errlen) {
     int n = ds4_session_qwen4_spec_cycle_impl(s, first_token, temperature, top_k,
                 top_p, min_p, rng, exact_sampling, accepted, accepted_cap, err, errlen);
-    ds4_session_freeze_tokens(s, accepted, n);
+    ds4_session_freeze_tokens(s, n);
     return n;
 }
 #endif
@@ -79761,14 +79761,14 @@ static uint64_t freeze_state_hash(ds4_session *s) {
 #ifndef DS4_NO_GPU
 /* Successful native evaluations only: no prompt-sync, drafts or HTTP bytes.
  * A V4.1 eval commits one input token, just as a Qwen cycle commits n tokens. */
-static void ds4_session_freeze_tokens(ds4_session *s, const int *tokens, int n) {
+static void ds4_session_freeze_tokens(ds4_session *s, int n) {
     if (!ds4_freeze_dir() || !s->freeze_request_id) return;
     for (int i = 0; i < n; i++) {
         if (s->freeze_generated == UINT64_MAX) abort();
-        fprintf(stderr, "FREEZE_TOKEN pid=%d nonce=%llu session=%p ordinal=%llu position=%d token=%d resume_ticket=%llu t=%.9f\n",
+        fprintf(stderr, "FREEZE_TOKEN pid=%d nonce=%llu session=%p ordinal=%llu position=%d resume_ticket=%llu t=%.9f\n",
                 getpid(), (unsigned long long)s->freeze_nonce, (void *)s,
                 (unsigned long long)++s->freeze_generated, s->checkpoint.len - n + i + 1,
-                tokens[i], (unsigned long long)s->freeze_resume_ticket, now_sec());
+                (unsigned long long)s->freeze_resume_ticket, now_sec());
     }
 }
 #endif
@@ -82311,7 +82311,7 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
         token_vec_push(&s->checkpoint, token);
         s->checkpoint_valid = true;
         if (!s->distributed && !s->sync_image_count && s->ds41_graph.tp_world == 1)
-            ds4_session_freeze_tokens(s, &token, 1);
+            ds4_session_freeze_tokens(s, 1);
         if (rewindable) d->rewind_end = s->ds41_graph.pos;
         return 0;
     }
