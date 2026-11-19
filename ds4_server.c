@@ -826,6 +826,7 @@ typedef struct {
     tool_calls calls;
     tool_result_span *tool_results;
     int tool_results_len;
+    const char *wire_end; /* OpenAI input; borrowed only while parsing messages. */
 } chat_msg;
 
 typedef struct {
@@ -926,6 +927,9 @@ typedef struct {
     stop_list anthropic_live_call_ids;
     char *anthropic_live_suffix_text;
     unsigned char *anthropic_live_suffix_trusted;
+    /* Byte spans in raw_body, not a second copy of the messages. */
+    size_t messages_offset, messages_len, steered_parent_len;
+    char *replay_tools, *steered_call;
     tool_replay_stats tool_replay;
 } request;
 
@@ -1122,6 +1126,8 @@ static void request_free(request *r) {
     free(r->anthropic_live_call_ids.v);
     free(r->anthropic_live_suffix_text);
     free(r->anthropic_live_suffix_trusted);
+    free(r->replay_tools);
+    free(r->steered_call);
     tool_schema_orders_free(&r->tool_orders);
     memset(r, 0, sizeof(*r));
 }
@@ -2279,7 +2285,7 @@ static bool parse_messages(const char **p, chat_msgs *msgs) {
             json_ws(p);
         }
         if (**p != '}') goto fail;
-        (*p)++;
+        msg.wire_end = ++(*p);
         if (!msg.role) msg.role = xstrdup("user");
         if (!msg.content) msg.content = xstrdup("");
         if (msg.images.len && strcmp(msg.role, "user")) goto fail;
@@ -4298,6 +4304,26 @@ static bool anthropic_validate_tool_results(server *s, const chat_msgs *msgs,
     return ok;
 }
 
+/* Compare the assistant reply as replayed by the client, rather than sampled
+ * DSML recovered from tool memory by ID. Each field is a delimited JSON string. */
+static char *openai_tool_turn_key(const request *r, const char *content,
+                                  const char *reasoning, const tool_calls *calls) {
+    buf key = {0};
+    buf_printf(&key, "%d:", (int)r->think_mode);
+    json_escape(&key, r->replay_tools ? r->replay_tools : "");
+    json_escape(&key, content ? content : "");
+    json_escape(&key, text_is_blank(reasoning) ? "" : reasoning);
+    for (int i = 0; i < calls->len; i++) {
+        const tool_call *tc = &calls->v[i];
+        json_escape(&key, tc->id ? tc->id : "");
+        json_escape(&key, tc->name ? tc->name : "");
+        char *args = json_minify_raw_value(tc->arguments ? tc->arguments : "{}");
+        json_escape(&key, args);
+        free(args);
+    }
+    return buf_take(&key);
+}
+
 /* Prepare the structured-message live-tool fast path.
  *
  * OpenAI Chat Completions and Anthropic Messages replay the assistant call plus
@@ -4310,19 +4336,40 @@ static void message_prepare_live_continuation(server *s, request *r,
 
     int tail_end = msgs->len;
     while (tail_end > 0 && role_is_system(msgs->v[tail_end - 1].role)) tail_end--;
-    int tail_start = tail_end;
+    int results_end = tail_end;
+    if (r->messages_len && tail_end == msgs->len) {
+        while (results_end > 0) {
+            const chat_msg *m = &msgs->v[results_end - 1];
+            if (strcmp(m->role, "user") || m->images.len || m->tool_call_ids_len || m->calls.len) break;
+            results_end--;
+        }
+    }
+    int tail_start = results_end;
     while (tail_start > 0 &&
            message_is_tool_result_tail(&msgs->v[tail_start - 1], r->api))
     {
         tail_start--;
     }
-    if (tail_start == tail_end) return;
+    if (tail_start == results_end) return;
 
     stop_list_clear(&r->anthropic_live_call_ids);
     for (int i = tail_start; i < msgs->len; i++) {
         chat_msg_collect_tool_call_ids(&msgs->v[i], &r->anthropic_live_call_ids);
     }
     if (r->anthropic_live_call_ids.len == 0) return;
+    if (results_end < tail_end) {
+        /* Only a complete result set immediately after the replayed call.
+         * The worker compares that call AND the conversation that produced it. */
+        if (tail_start < 2) return;
+        const chat_msg *call = &msgs->v[tail_start - 1];
+        if (strcmp(call->role, "assistant") || call->calls.len != results_end - tail_start ||
+            call->calls.len != r->anthropic_live_call_ids.len) return;
+        for (int i = tail_start; i < results_end; i++)
+            if (msgs->v[i].tool_call_ids_len != 1) return;
+        r->steered_parent_len = r->messages_len -
+            (size_t)(msgs->v[msgs->len - 1].wire_end - msgs->v[tail_start - 2].wire_end);
+        r->steered_call = openai_tool_turn_key(r, call->content, call->reasoning, &call->calls);
+    }
 
     free(r->anthropic_live_suffix_text);
     free(r->anthropic_live_suffix_trusted);
@@ -4363,9 +4410,15 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
         p++;
         if (!strcmp(key, "messages")) {
             chat_msgs_free(&msgs);
+            json_ws(&p);
+            const char *begin = p;
             if (!parse_messages(&p, &msgs)) {
                 free(key);
                 goto bad;
+            }
+            if (r->model_syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41) {
+                r->messages_offset = (size_t)(begin - body);
+                r->messages_len = msgs.len ? (size_t)(msgs.v[msgs.len - 1].wire_end - begin) : 0;
             }
             got_messages = true;
         } else if (!strcmp(key, "tools")) {
@@ -4503,6 +4556,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
         return false;
     }
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
+    if (r->messages_len && r->has_tools) r->replay_tools = xstrdup(tool_schemas);
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
@@ -10504,9 +10558,11 @@ typedef struct {
     int live_tokens;
     /* Optional rendered conversation text that the client is expected to replay.
      * Responses uses this because visible replay can omit hidden reasoning.
-     * Anthropic currently uses only the call-id side of the state. */
+     * For steered OpenAI turns these are the previous input messages; the
+     * replayed assistant reply and template settings are compared separately. */
     char *visible_text;
     size_t visible_len;
+    char *openai_call;
     visible_image_key images;
     /* Tool-call ids generated at the same live frontier. A following tool
      * result for these ids is a direct protocol continuation and should not
@@ -11086,6 +11142,8 @@ static void tool_memory_free(tool_memory *m) {
 static void live_tool_state_clear_locked(live_tool_state *st) {
     if (!st) return;
     stop_list_clear(&st->call_ids);
+    free(st->openai_call);
+    st->openai_call = NULL;
     free(st->visible_text);
     st->visible_text = NULL;
     st->visible_len = 0;
@@ -11161,11 +11219,24 @@ static void responses_live_remember(server *s, server_slot *slot,
     pthread_mutex_unlock(&s->tool_mu);
 }
 
-static void anthropic_live_remember(server *s, server_slot *slot,
+static void anthropic_live_remember(server *s, server_slot *slot, request *r,
+                                    const char *content, const char *reasoning,
                                     const tool_calls *calls) {
     if (!s || !slot || !calls || calls->len == 0) return;
+    char *key = r->messages_len && r->raw_body ? openai_tool_turn_key(r, content, reasoning, calls) : NULL;
+    if (key) {
+        memmove(r->raw_body, r->raw_body + r->messages_offset, r->messages_len);
+        r->raw_body[r->messages_len] = '\0';
+    }
     pthread_mutex_lock(&s->tool_mu);
     live_tool_state_clear_locked(&slot->anthropic_live);
+    if (key) {
+        /* Transfer the existing request buffer to this live call only. */
+        slot->anthropic_live.visible_text = r->raw_body;
+        slot->anthropic_live.visible_len = r->messages_len;
+        slot->anthropic_live.openai_call = key;
+        r->raw_body = NULL;
+    }
     for (int i = 0; i < calls->len; i++) {
         id_list_push_unique(&slot->anthropic_live.call_ids, calls->v[i].id);
     }
@@ -12662,6 +12733,13 @@ static bool slot_text_reuse_allowed(const request *req, const server_slot *slot)
     return req && !req->prompt_ambiguous && slot && !slot->session_ambiguous;
 }
 
+static bool steered_tool_replay_matches(const live_tool_state *live, const request *r) {
+    if (!r->steered_call) return true; /* Unchanged tool-result-only path. */
+    return r->raw_body && live->openai_call && r->steered_parent_len == live->visible_len &&
+           !strcmp(r->steered_call, live->openai_call) &&
+           !memcmp(r->raw_body + r->messages_offset, live->visible_text, live->visible_len);
+}
+
 static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
                                           const request *req) {
     slot_reuse pr = { REUSE_NONE, 0, 0, 0 };
@@ -12734,9 +12812,8 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
 
     if ((req->api == API_ANTHROPIC || req->api == API_OPENAI) && req->anthropic_live_suffix_text &&
         req->anthropic_live_call_ids.len > 0 &&
-        anthropic_live_matches_request_locked(slot,
-                                              &req->anthropic_live_call_ids,
-                                              live_pos))
+        anthropic_live_matches_request_locked(slot, &req->anthropic_live_call_ids, live_pos) &&
+        steered_tool_replay_matches(&slot->anthropic_live, req))
     {
         pr.kind = REUSE_ANTHROPIC_TOOL_OUTPUT;
         pr.reuse_tokens = live_pos;
@@ -16185,7 +16262,7 @@ decode_again:
             (j->req.api == API_OPENAI || j->req.api == API_ANTHROPIC)) {
             if (parsed_calls.len && strcmp(final_finish, "error") &&
                 strcmp(final_finish, "length"))
-                anthropic_live_remember(s, slot, &parsed_calls);
+                anthropic_live_remember(s, slot, &j->req, parsed_content, parsed_reasoning, &parsed_calls);
             else
                 anthropic_live_clear(s, slot);
         }
