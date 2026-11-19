@@ -43833,6 +43833,8 @@ static void ds41_encoder_acquire(ds41_gpu_graph *g, const ds4_model *m,
     /* A wide layer sweep reads each encoder layer only once, without pinning
      * a second long-lived set of experts or discarding the decode cache. */
     if (g->carry_cap && !getenv("DS4_METAL_DISABLE_V41_WIDE_PREFILL")) return;
+    /* The budget saved here and restored on release is the base budget. */
+    if (!ds4_gpu_stream_expert_cache_release_decode_extension()) return;
     const uint32_t cache = ds4_gpu_stream_expert_cache_configured_count();
     uint64_t expert_bytes = 0, bytes = 0;
     if (!ds4_streaming_routed_expert_bytes(w, &expert_bytes)) return;
@@ -75405,6 +75407,19 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
         ds4_gpu_set_streaming_expert_cache_budget(e->ssd_streaming_cache_experts);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+        /* Decode is SSD-read bound, so between layer-major prefills the
+         * prefill expert headroom is worth more as extra dynamic cache. */
+        if (e->ssd_streaming && e->ssd_streaming_prefill_headroom_bytes != 0 &&
+            getenv("DS4_METAL_DISABLE_STREAMING_DECODE_CACHE_EXTENSION") == NULL) {
+            uint64_t expert_bytes = 0;
+            if (ds4_streaming_routed_expert_bytes(&e->weights, &expert_bytes) &&
+                expert_bytes != 0) {
+                ds4_gpu_set_streaming_expert_cache_decode_extension((uint32_t)
+                    (e->ssd_streaming_prefill_headroom_bytes / expert_bytes));
+            }
+        }
+#endif
 #if defined(__APPLE__)
         /* Keep the weights used by every token from competing with streamed
          * experts in the file cache. These bytes are already in the model
@@ -80193,6 +80208,11 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             /* Never add an encoder sweep just to defer the decoder. A short
              * remainder finishes the pending decoder here, then runs normally. */
             const bool layer_major = count > 1u;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+            /* A layer sweep needs the expert headroom that decode borrowed. */
+            if (layer_major && !short_count)
+                (void)ds4_gpu_stream_expert_cache_release_decode_extension();
+#endif
             if (getenv("DS4_FREEZE_DIR"))
                 fprintf(stderr, "FREEZE_PREFILL session=%p from=%d count=%u total=%d\n",
                         (void *)s, i, count, prompt->len);
@@ -80231,6 +80251,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 s->progress(s->progress_ud, "prefill_chunk", i, prompt->len);
         }
         ds41_encoder_release(g, &e->model, &encoder);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+        ds4_gpu_stream_expert_cache_extend_for_decode();
+#endif
         if (s->retire_ticket) {
             /* The saved prefix lacks logits. It is retired, never reusable:
              * do NOT run ordinary cancellation's pending output head. */

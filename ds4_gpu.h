@@ -401,6 +401,12 @@ static inline int ds4_gpu_device_is_m5_apple_silicon(void) { return 0; }
 static inline int ds4_gpu_device_is_m5_or_m6_apple_silicon(void) { return 0; }
 #endif
 void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts);
+/* Decode cache extension: experts the streaming cache may hold beyond its
+ * budget between layer-major prefills, which need that memory themselves.
+ * Extend once a prefill has finished; release before a layer-major chunk. */
+void ds4_gpu_set_streaming_expert_cache_decode_extension(uint32_t experts);
+void ds4_gpu_stream_expert_cache_extend_for_decode(void);
+int ds4_gpu_stream_expert_cache_release_decode_extension(void);
 void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes);
 int ds4_gpu_qwen4_conv_stream_rows_tensor(
         ds4_gpu_tensor *x, ds4_gpu_tensor *hist_pool,
