@@ -54,7 +54,7 @@ printf '[%s] starting %s on port %s\n' "$(date)" "$model_id" "$PORT" >> "$STATE_
 case "$model_id" in
     deepseek-v4.1-flash)
         export DS4_METAL_STREAMING_SLAB_RESIDENCY=1
-        export DS4_METAL_GPU_BUSY_PROFILE=1
+        export DS4_PROFILE_DIR="$STATE_DIR/profile"
         export DS4_METAL_STREAMING_EXPERT_TIMING_SUMMARY=1
         export DS4_ENGRAM_PARALLEL_DECODE=1
         exec "$binary" --chdir "$runtime" -m "$model" \

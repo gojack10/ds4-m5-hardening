@@ -1621,3 +1621,4 @@ gguf-tools/quality-testing/score_official_verify: gguf-tools/quality-testing/sco
 # Local deployed serving features.
 ds4.o ds4_cpu.o: ds4_model_hash.h ds4_v41_intervention.h ds4_freeze.h
 ds4_server.o ds4_server_cpu.o: ds4_v41_intervention.h ds4_terminal.h ds4_freeze.h ds4_reasoning_guard.h
+ds4.o ds4_cpu.o ds4_server.o ds4_server_cpu.o ds4_metal.o: ds4_profile.h

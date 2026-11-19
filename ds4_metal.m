@@ -27,6 +27,8 @@
 #include "ds4_gpu.h"
 #include "ds4_image.h"
 #include "ds4_metal_device.h"
+#define DS4_PROFILE_IMPLEMENTATION
+#include "ds4_profile.h"
 
 /*
  * Objective-C Metal glue for the C engine.
@@ -73,7 +75,7 @@ static bool g_terminal_closed, g_terminal_failed;
 static uint64_t g_retired_pause_ticket;
 static uint64_t g_terminal_ticket, g_terminal_last_ticket;
 static uint64_t g_keepalive_submitted, g_keepalive_completed, g_keepalive_parked;
-static char g_freeze_id_key, g_freeze_keepalive_key;
+static char g_freeze_keepalive_key;
 
 static void ds4_freeze_reap(void) {
     for (NSUInteger i = g_freeze_cbs.count; i > 0; i--) {
@@ -85,11 +87,8 @@ static void ds4_freeze_reap(void) {
             continue;
         }
         if (cb.status == MTLCommandBufferStatusCompleted) {
-            uint64_t seq = [objc_getAssociatedObject(cb, &g_freeze_id_key) unsignedLongLongValue];
             bool keepalive = [objc_getAssociatedObject(cb, &g_freeze_keepalive_key) boolValue];
             if (keepalive) g_keepalive_completed++;
-            fprintf(stderr, "FREEZE_BUFFER complete=%llu keepalive=%d status=%lu error=0\n",
-                    (unsigned long long)seq, keepalive, (unsigned long)cb.status);
             if (cb.GPUEndTime > g_freeze_gpu_end) g_freeze_gpu_end = cb.GPUEndTime;
             g_freeze_completed++;
             [g_freeze_cbs removeObjectAtIndex:i - 1];
@@ -97,9 +96,24 @@ static void ds4_freeze_reap(void) {
     }
 }
 
+/* Label of the command buffer about to be committed by this thread. */
+static _Thread_local const char *g_profile_commit_label;
+
+/* Record the buffer's commit, driver and GPU times when it completes. */
+static void ds4_profile_attach(id<MTLCommandBuffer> cb, bool keepalive) {
+    if (!cb || !ds4_profile_on()) return;
+    struct { char text[DS4_PROFILE_LABEL]; } label;
+    ds4_profile_text(label.text, sizeof(label.text), g_profile_commit_label);
+    const uint64_t commit = ds4_profile_now();
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        ds4_profile_batch(commit, label.text, keepalive, done.kernelStartTime, done.kernelEndTime,
+                          done.GPUStartTime, done.GPUEndTime);
+    }];
+}
+
 static int ds4_freeze_commit_kind(id<MTLCommandBuffer> cb, bool keepalive) {
     const char *dir = getenv("DS4_FREEZE_DIR");
-    if (!dir || !*dir) { [cb commit]; return 1; }
+    if (!dir || !*dir) { ds4_profile_attach(cb, keepalive); [cb commit]; return 1; }
     pthread_mutex_lock(&g_freeze_mu);
     if (g_freeze_paused) {
         g_freeze_blocked++;
@@ -124,11 +138,10 @@ static int ds4_freeze_commit_kind(id<MTLCommandBuffer> cb, bool keepalive) {
     if (!g_freeze_cbs) g_freeze_cbs = [NSMutableArray new];
     if (!cb) { pthread_mutex_unlock(&g_freeze_mu); abort(); }
     [g_freeze_cbs addObject:cb];
-    uint64_t seq = ++g_freeze_submitted;
-    objc_setAssociatedObject(cb, &g_freeze_id_key, @(seq), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    g_freeze_submitted++;
     objc_setAssociatedObject(cb, &g_freeze_keepalive_key, @(keepalive), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (keepalive) g_keepalive_submitted++;
-    fprintf(stderr, "FREEZE_BUFFER submit=%llu keepalive=%d\n", (unsigned long long)seq, keepalive);
+    ds4_profile_attach(cb, keepalive);
     [cb commit];
     pthread_mutex_unlock(&g_freeze_mu);
     return 1;
@@ -1485,7 +1498,9 @@ static void ds4_gpu_invalidate_completion_counters(void) {
 }
 
 static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *label) {
+    const uint64_t wait_start = ds4_profile_now();
     [cb waitUntilCompleted];
+    ds4_profile_wait(wait_start, ds4_profile_now(), label);
     if (getenv("DS4_METAL_CB_TIMES")) {
         static double prev_gpu_end;
         static uint64_t n_printed;
@@ -1707,7 +1722,10 @@ static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, con
     if (!owned) return 1;
 
     const double t_commit = ds4_gpu_now_ms();
-    if (!ds4_freeze_commit(cb)) return 0;
+    g_profile_commit_label = label;
+    const int committed = ds4_freeze_commit(cb);
+    g_profile_commit_label = NULL;
+    if (!committed) return 0;
     int ok = ds4_gpu_wait_pending_command_buffers(label);
     if (!ds4_gpu_wait_command_buffer(cb, label)) {
         ok = 0;
@@ -14014,6 +14032,7 @@ static int ds4_gpu_stream_expert_pread_into(
     }
 
     const double t0 = ds4_gpu_now_ms();
+    const uint64_t read_start = ds4_profile_now();
     uint64_t pos = 0;
     int ok = 1;
     while (pos < len) {
@@ -14029,6 +14048,7 @@ static int ds4_gpu_stream_expert_pread_into(
         }
         pos += (uint64_t)nread;
     }
+    ds4_profile_read(read_start, ds4_profile_now(), offset, pos);
     const double dt = ds4_gpu_now_ms() - t0;
     if (read_bytes) *read_bytes = pos;
     if (ms_out) *ms_out = dt;

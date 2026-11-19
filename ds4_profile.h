@@ -1,0 +1,395 @@
+#ifndef DS4_PROFILE_H
+#define DS4_PROFILE_H
+
+/* Always-on decode recorder (Metal builds).
+ *
+ * With DS4_PROFILE_DIR set, every GPU command buffer, expert slice read, host
+ * wait and layer boundary is timestamped in memory and written at each token
+ * boundary as numeric JSONL:
+ *
+ *   tokens.jsonl  one line per segment (prefill or token) with where its wall
+ *                 time went
+ *   events.jsonl  one line per event, joined to tokens.jsonl by "seg"
+ *
+ * Both files rotate once to NAME.1.jsonl at a size cap, so the directory stays
+ * near DS4_PROFILE_MAX_MB (default 1024). No prompt or output text is written.
+ * Hooks cost one clock read and one array store; the write happens between
+ * tokens and each segment line reports it as prof_us.
+ *
+ * All times share one clock: CLOCK_UPTIME_RAW nanoseconds, the base Metal uses
+ * for command-buffer GPU times. */
+
+#include <stdint.h>
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+
+int ds4_profile_on(void);
+uint64_t ds4_profile_now(void);
+
+/* Segment boundaries, called by the thread that owns generation. */
+void ds4_profile_request_begin(const char *request_id);
+void ds4_profile_token(int completion, int pos);
+void ds4_profile_request_end(void);
+
+/* Events, callable from any thread. Times are ds4_profile_now() values;
+ * GPU and kernel times are Metal's seconds. */
+void ds4_profile_batch(uint64_t commit_ns, const char *label, int keepalive,
+                       double kernel_start, double kernel_end,
+                       double gpu_start, double gpu_end);
+void ds4_profile_read(uint64_t t0, uint64_t t1, uint64_t offset, uint64_t bytes);
+void ds4_profile_wait(uint64_t t0, uint64_t t1, const char *label);
+void ds4_profile_layer(uint32_t layer);
+
+#else
+
+static inline int ds4_profile_on(void) { return 0; }
+static inline uint64_t ds4_profile_now(void) { return 0; }
+static inline void ds4_profile_request_begin(const char *request_id) { (void)request_id; }
+static inline void ds4_profile_token(int completion, int pos) { (void)completion; (void)pos; }
+static inline void ds4_profile_request_end(void) {}
+static inline void ds4_profile_wait(uint64_t t0, uint64_t t1, const char *label) {
+    (void)t0; (void)t1; (void)label;
+}
+static inline void ds4_profile_layer(uint32_t layer) { (void)layer; }
+
+#endif
+
+#ifdef DS4_PROFILE_IMPLEMENTATION
+
+#include <os/lock.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { DS4_PROFILE_BATCH, DS4_PROFILE_READ, DS4_PROFILE_WAIT, DS4_PROFILE_LAYER };
+enum { DS4_PROFILE_EVENT_CAP = 65536, DS4_PROFILE_LABEL = 32 };
+
+typedef struct {
+    uint8_t kind, keepalive;
+    uint32_t layer;
+    uint64_t t0, t1;            /* batch: commit, completion handler */
+    uint64_t gpu0, gpu1;        /* batch: GPU start, end */
+    uint64_t kernel0, kernel1;  /* batch: driver start, end; read: offset, bytes */
+    char label[DS4_PROFILE_LABEL];
+} ds4_profile_event;
+
+typedef struct { uint64_t t0, t1; } ds4_profile_span;
+
+typedef struct {
+    FILE *fp;
+    char path[1024], old[1024];
+    uint64_t bytes, cap;
+} ds4_profile_file;
+
+static struct {
+    int state;                      /* 0 unknown, 1 on, -1 off */
+    os_unfair_lock lock;
+    os_unfair_lock segment_lock;    /* serializes segment boundaries */
+    ds4_profile_event *events;      /* written by hooks under lock */
+    ds4_profile_event *flush;       /* written under segment_lock */
+    ds4_profile_span *spans;
+    uint32_t count;
+    uint64_t dropped;
+    ds4_profile_file tokens, detail;
+    char request[128];
+    int open;                       /* 0 none, 1 prefill, 2 token */
+    int completion, pos;
+    uint64_t seg, seg_t0;
+} g_profile;
+
+uint64_t ds4_profile_now(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static void ds4_profile_text(char *dst, size_t cap, const char *src) {
+    size_t n = 0;
+    for (; src && src[n] && n + 1 < cap; n++) {
+        const unsigned char c = (unsigned char)src[n];
+        dst[n] = (c < 0x20 || c > 0x7e || c == '"' || c == '\\') ? '_' : (char)c;
+    }
+    dst[n] = 0;
+}
+
+static int ds4_profile_open(ds4_profile_file *f, const char *dir, const char *name, uint64_t cap) {
+    snprintf(f->path, sizeof(f->path), "%s/%s.jsonl", dir, name);
+    snprintf(f->old, sizeof(f->old), "%s/%s.1.jsonl", dir, name);
+    f->cap = cap;
+    f->fp = fopen(f->path, "a");
+    if (!f->fp) return 0;
+    struct stat st;
+    f->bytes = fstat(fileno(f->fp), &st) == 0 ? (uint64_t)st.st_size : 0;
+    setvbuf(f->fp, NULL, _IOFBF, 1u << 20);
+    return 1;
+}
+
+/* One older generation is kept, so a file pair never exceeds twice its cap. */
+static void ds4_profile_rotate(ds4_profile_file *f) {
+    if (!f->fp || f->bytes < f->cap) return;
+    fclose(f->fp);
+    rename(f->path, f->old);
+    f->fp = fopen(f->path, "a");
+    f->bytes = 0;
+    if (f->fp) setvbuf(f->fp, NULL, _IOFBF, 1u << 20);
+}
+
+int ds4_profile_on(void) {
+    if (g_profile.state) return g_profile.state > 0;
+    static os_unfair_lock init = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&init);
+    if (!g_profile.state) {
+        const char *dir = getenv("DS4_PROFILE_DIR");
+        int ok = dir && *dir;
+        if (ok) {
+            const char *mb_env = getenv("DS4_PROFILE_MAX_MB");
+            uint64_t mb = mb_env && *mb_env ? strtoull(mb_env, NULL, 10) : 1024;
+            if (mb < 16) mb = 16;
+            mkdir(dir, 0755);
+            g_profile.events = malloc(sizeof(ds4_profile_event) * DS4_PROFILE_EVENT_CAP);
+            g_profile.flush = malloc(sizeof(ds4_profile_event) * DS4_PROFILE_EVENT_CAP);
+            g_profile.spans = malloc(sizeof(ds4_profile_span) * DS4_PROFILE_EVENT_CAP);
+            /* 1/16 of the budget for segment lines, the rest for events; each
+             * keeps one rotated generation. */
+            ok = g_profile.events && g_profile.flush && g_profile.spans &&
+                ds4_profile_open(&g_profile.tokens, dir, "tokens", (mb << 20) / 32) &&
+                ds4_profile_open(&g_profile.detail, dir, "events", (mb << 20) * 15 / 32);
+        }
+        if (ok) {
+            struct timespec wall;
+            clock_gettime(CLOCK_REALTIME, &wall);
+            /* Segment ids continue from wall-clock microseconds, so they stay
+             * unique across restarts. */
+            g_profile.seg = (uint64_t)wall.tv_sec * 1000000u + (uint64_t)wall.tv_nsec / 1000u;
+            uint64_t t = ds4_profile_now();
+            for (int i = 0; i < 1024; i++) (void)ds4_profile_now();
+            const uint64_t clock_ns = (ds4_profile_now() - t) / 1024;
+            const int n = fprintf(g_profile.tokens.fp,
+                "{\"k\":\"start\",\"pid\":%d,\"ts\":%lld.%03ld,\"clock_ns\":%llu}\n",
+                (int)getpid(), (long long)wall.tv_sec, wall.tv_nsec / 1000000,
+                (unsigned long long)clock_ns);
+            if (n > 0) g_profile.tokens.bytes += (uint64_t)n;
+            fflush(g_profile.tokens.fp);
+        }
+        g_profile.state = ok ? 1 : -1;
+    }
+    os_unfair_lock_unlock(&init);
+    return g_profile.state > 0;
+}
+
+static ds4_profile_event *ds4_profile_slot(void) {
+    if (g_profile.count == DS4_PROFILE_EVENT_CAP) {
+        g_profile.dropped++;
+        return NULL;
+    }
+    return &g_profile.events[g_profile.count++];
+}
+
+void ds4_profile_batch(uint64_t commit_ns, const char *label, int keepalive,
+                       double kernel_start, double kernel_end,
+                       double gpu_start, double gpu_end) {
+    if (!ds4_profile_on()) return;
+    const uint64_t done = ds4_profile_now();
+    os_unfair_lock_lock(&g_profile.lock);
+    ds4_profile_event *e = ds4_profile_slot();
+    if (e) {
+        e->kind = DS4_PROFILE_BATCH;
+        e->keepalive = keepalive != 0;
+        e->t0 = commit_ns;
+        e->t1 = done;
+        e->kernel0 = (uint64_t)(kernel_start * 1e9);
+        e->kernel1 = (uint64_t)(kernel_end * 1e9);
+        e->gpu0 = (uint64_t)(gpu_start * 1e9);
+        e->gpu1 = (uint64_t)(gpu_end * 1e9);
+        ds4_profile_text(e->label, sizeof(e->label), label);
+    }
+    os_unfair_lock_unlock(&g_profile.lock);
+}
+
+void ds4_profile_read(uint64_t t0, uint64_t t1, uint64_t offset, uint64_t bytes) {
+    if (!ds4_profile_on()) return;
+    os_unfair_lock_lock(&g_profile.lock);
+    ds4_profile_event *e = ds4_profile_slot();
+    if (e) {
+        e->kind = DS4_PROFILE_READ;
+        e->t0 = t0;
+        e->t1 = t1;
+        e->kernel0 = offset;
+        e->kernel1 = bytes;
+    }
+    os_unfair_lock_unlock(&g_profile.lock);
+}
+
+void ds4_profile_wait(uint64_t t0, uint64_t t1, const char *label) {
+    if (!ds4_profile_on()) return;
+    os_unfair_lock_lock(&g_profile.lock);
+    ds4_profile_event *e = ds4_profile_slot();
+    if (e) {
+        e->kind = DS4_PROFILE_WAIT;
+        e->t0 = t0;
+        e->t1 = t1;
+        ds4_profile_text(e->label, sizeof(e->label), label);
+    }
+    os_unfair_lock_unlock(&g_profile.lock);
+}
+
+void ds4_profile_layer(uint32_t layer) {
+    if (!ds4_profile_on()) return;
+    const uint64_t now = ds4_profile_now();
+    os_unfair_lock_lock(&g_profile.lock);
+    ds4_profile_event *e = ds4_profile_slot();
+    if (e) {
+        e->kind = DS4_PROFILE_LAYER;
+        e->layer = layer;
+        e->t0 = now;
+    }
+    os_unfair_lock_unlock(&g_profile.lock);
+}
+
+static int ds4_profile_span_cmp(const void *a, const void *b) {
+    const ds4_profile_span *x = a, *y = b;
+    return x->t0 < y->t0 ? -1 : x->t0 > y->t0;
+}
+
+/* Total time covered by at least one span. */
+static uint64_t ds4_profile_union(ds4_profile_span *s, uint32_t n) {
+    if (!n) return 0;
+    qsort(s, n, sizeof(*s), ds4_profile_span_cmp);
+    uint64_t total = 0, t0 = s[0].t0, t1 = s[0].t1;
+    for (uint32_t i = 1; i < n; i++) {
+        if (s[i].t0 > t1) {
+            total += t1 - t0;
+            t0 = s[i].t0;
+            t1 = s[i].t1;
+        } else if (s[i].t1 > t1) {
+            t1 = s[i].t1;
+        }
+    }
+    return total + (t1 - t0);
+}
+
+static double ds4_profile_us(uint64_t t, uint64_t origin) {
+    return ((double)t - (double)origin) / 1000.0;
+}
+
+/* Close the open segment at `now` and write it. Events recorded outside a
+ * segment (idle keepalives) are discarded. */
+static void ds4_profile_close(uint64_t now) {
+    os_unfair_lock_lock(&g_profile.lock);
+    const uint32_t n = g_profile.count;
+    const uint64_t dropped = g_profile.dropped;
+    if (g_profile.open) memcpy(g_profile.flush, g_profile.events, sizeof(ds4_profile_event) * n);
+    g_profile.count = 0;
+    g_profile.dropped = 0;
+    os_unfair_lock_unlock(&g_profile.lock);
+    if (!g_profile.open || !g_profile.tokens.fp || !g_profile.detail.fp) return;
+
+    const uint64_t t0 = g_profile.seg_t0, seg = g_profile.seg;
+    const ds4_profile_event *ev = g_profile.flush;
+    ds4_profile_span *spans = g_profile.spans;
+    uint32_t batches = 0, reads = 0, waits = 0, n_gpu = 0, n_read = 0, n_any = 0;
+    uint64_t gpu_sum = 0, read_sum = 0, read_bytes = 0, wait_gpu = 0, wait_other = 0, queue = 0;
+
+    FILE *fp = g_profile.detail.fp;
+    for (uint32_t i = 0; i < n; i++) {
+        const ds4_profile_event *e = &ev[i];
+        int w = 0;
+        if (e->kind == DS4_PROFILE_BATCH) {
+            if (!e->keepalive) {
+                batches++;
+                if (e->gpu1 > e->gpu0) {
+                    gpu_sum += e->gpu1 - e->gpu0;
+                    spans[n_gpu++] = (ds4_profile_span){e->gpu0, e->gpu1};
+                }
+                if (e->gpu0 > e->t0) queue += e->gpu0 - e->t0;
+            }
+            w = fprintf(fp, "{\"seg\":%llu,\"k\":\"batch\",\"label\":\"%s\",\"keepalive\":%d,"
+                "\"commit\":%.1f,\"kernel0\":%.1f,\"kernel1\":%.1f,\"gpu0\":%.1f,\"gpu1\":%.1f,\"done\":%.1f}\n",
+                (unsigned long long)seg, e->label, e->keepalive,
+                ds4_profile_us(e->t0, t0), ds4_profile_us(e->kernel0, t0), ds4_profile_us(e->kernel1, t0),
+                ds4_profile_us(e->gpu0, t0), ds4_profile_us(e->gpu1, t0), ds4_profile_us(e->t1, t0));
+        } else if (e->kind == DS4_PROFILE_READ) {
+            reads++;
+            read_sum += e->t1 - e->t0;
+            read_bytes += e->kernel1;
+            w = fprintf(fp, "{\"seg\":%llu,\"k\":\"read\",\"t0\":%.1f,\"t1\":%.1f,\"offset\":%llu,\"bytes\":%llu}\n",
+                (unsigned long long)seg, ds4_profile_us(e->t0, t0), ds4_profile_us(e->t1, t0),
+                (unsigned long long)e->kernel0, (unsigned long long)e->kernel1);
+        } else if (e->kind == DS4_PROFILE_WAIT) {
+            waits++;
+            if (!strcmp(e->label, "engram")) wait_other += e->t1 - e->t0;
+            else wait_gpu += e->t1 - e->t0;
+            w = fprintf(fp, "{\"seg\":%llu,\"k\":\"wait\",\"label\":\"%s\",\"t0\":%.1f,\"t1\":%.1f}\n",
+                (unsigned long long)seg, e->label, ds4_profile_us(e->t0, t0), ds4_profile_us(e->t1, t0));
+        } else {
+            w = fprintf(fp, "{\"seg\":%llu,\"k\":\"layer\",\"layer\":%u,\"t\":%.1f}\n",
+                (unsigned long long)seg, e->layer, ds4_profile_us(e->t0, t0));
+        }
+        if (w > 0) g_profile.detail.bytes += (uint64_t)w;
+    }
+    fflush(fp);
+
+    /* gpu: time the GPU was executing. read: time an expert read was in
+     * flight. busy: time either was true. idle: neither, so host work or
+     * hand-off latency. */
+    const uint64_t gpu = ds4_profile_union(spans, n_gpu);
+    n_any = n_gpu;
+    for (uint32_t i = 0; i < n; i++)
+        if (ev[i].kind == DS4_PROFILE_READ) spans[n_any++] = (ds4_profile_span){ev[i].t0, ev[i].t1};
+    const uint64_t busy = ds4_profile_union(spans, n_any);
+    for (uint32_t i = 0; i < n; i++)
+        if (ev[i].kind == DS4_PROFILE_READ) spans[n_read++] = (ds4_profile_span){ev[i].t0, ev[i].t1};
+    const uint64_t read = ds4_profile_union(spans, n_read);
+    const uint64_t wall = now - t0;
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    const uint64_t prof = ds4_profile_now() - now;
+    const int w = fprintf(g_profile.tokens.fp,
+        "{\"seg\":%llu,\"k\":\"%s\",\"req\":\"%s\",\"completion\":%d,\"pos\":%d,\"ts\":%lld.%03ld,"
+        "\"wall_ms\":%.3f,\"gpu_ms\":%.3f,\"read_ms\":%.3f,\"busy_ms\":%.3f,\"idle_ms\":%.3f,"
+        "\"gpu_sum_ms\":%.3f,\"read_sum_ms\":%.3f,\"read_mb\":%.2f,\"gpu_wait_ms\":%.3f,"
+        "\"engram_wait_ms\":%.3f,\"queue_ms\":%.3f,\"batches\":%u,\"reads\":%u,\"waits\":%u,"
+        "\"events\":%u,\"dropped\":%llu,\"prof_us\":%.1f}\n",
+        (unsigned long long)seg, g_profile.open == 2 ? "token" : "prefill", g_profile.request,
+        g_profile.completion, g_profile.pos, (long long)ts.tv_sec, ts.tv_nsec / 1000000,
+        wall / 1e6, gpu / 1e6, read / 1e6, busy / 1e6, wall > busy ? (wall - busy) / 1e6 : 0.0,
+        gpu_sum / 1e6, read_sum / 1e6, read_bytes / 1048576.0, wait_gpu / 1e6,
+        wait_other / 1e6, queue / 1e6, batches, reads, waits, n,
+        (unsigned long long)dropped, prof / 1e3);
+    if (w > 0) g_profile.tokens.bytes += (uint64_t)w;
+    fflush(g_profile.tokens.fp);
+    ds4_profile_rotate(&g_profile.tokens);
+    ds4_profile_rotate(&g_profile.detail);
+}
+
+/* One generation at a time is assumed: a second concurrent request would
+ * interleave its segments with the first. */
+static void ds4_profile_begin(int open, int completion, int pos, const char *request_id) {
+    const uint64_t now = ds4_profile_now();
+    os_unfair_lock_lock(&g_profile.segment_lock);
+    ds4_profile_close(now);
+    if (request_id) ds4_profile_text(g_profile.request, sizeof(g_profile.request), request_id);
+    g_profile.open = open;
+    g_profile.completion = completion;
+    g_profile.pos = pos;
+    g_profile.seg++;
+    g_profile.seg_t0 = now;
+    os_unfair_lock_unlock(&g_profile.segment_lock);
+}
+
+void ds4_profile_request_begin(const char *request_id) {
+    if (ds4_profile_on()) ds4_profile_begin(1, -1, -1, request_id ? request_id : "");
+}
+
+void ds4_profile_token(int completion, int pos) {
+    if (ds4_profile_on()) ds4_profile_begin(2, completion, pos, NULL);
+}
+
+void ds4_profile_request_end(void) {
+    if (ds4_profile_on()) ds4_profile_begin(0, 0, 0, NULL);
+}
+
+#endif /* DS4_PROFILE_IMPLEMENTATION */
+#endif

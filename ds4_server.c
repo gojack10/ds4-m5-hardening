@@ -7,6 +7,7 @@
 #include "ds4_kvstore.h"
 #include "ds4_tp.h"
 #include "ds4_terminal.h"
+#include "ds4_profile.h"
 #include "rax.h"
 
 /* OpenAI/Anthropic compatible local server.
@@ -15356,6 +15357,7 @@ decode_again:
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
            ds4_session_pos(slot->session) < ds4_session_ctx(slot->session)) {
+        ds4_profile_token(completion, ds4_session_pos(slot->session));
         if (getenv("DS4_FREEZE_DIR")) {
             fprintf(stderr, "FREEZE_DECODE request=%s job=%p session=%p completion=%d pos=%d t=%.9f\n",
                     j->req.request_id, (void *)j, (void *)slot->session, completion,
@@ -16300,7 +16302,9 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (ds4_freeze_dir() && s->terminal.supported)
         ds4_session_set_freeze_request(slot->session, j->req.request_id);
     ds4_session_set_cancel(slot->session, job_cancelled, j);
+    ds4_profile_request_begin(j->req.request_id);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
+    ds4_profile_request_end();
     ds4_session_set_cancel(slot->session, NULL, NULL);
     if (getenv("DS4_FREEZE_DIR")) ds4_session_set_freeze_request(slot->session, NULL);
     if (ds4_session_freeze_retiring(slot->session)) {
