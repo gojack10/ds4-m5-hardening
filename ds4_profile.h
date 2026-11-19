@@ -14,6 +14,13 @@
  *
  * Both files rotate once to NAME.1.jsonl at a size cap, so the directory stays
  * near DS4_PROFILE_MAX_MB (default 1024). No prompt or output text is written.
+ *
+ * events.jsonl also carries the expert-cache trace: the experts each layer
+ * selected and which of them were not resident ("pick"), the per-expert
+ * selection counts of each prefill chunk ("pfill"), and every entry that left
+ * the cache ("evict"). Together they are the cache's complete access stream,
+ * so cache sizes, eviction rules and prefetch predictors can be replayed
+ * offline.
  * Hooks cost one clock read and one array store; the write happens between
  * tokens and each segment line reports it as prof_us.
  *
@@ -40,6 +47,13 @@ void ds4_profile_batch(uint64_t commit_ns, const char *label, int keepalive,
 void ds4_profile_read(uint64_t t0, uint64_t t1, uint64_t offset, uint64_t bytes);
 void ds4_profile_wait(uint64_t t0, uint64_t t1, const char *label);
 void ds4_profile_layer(uint32_t layer);
+
+/* Expert-cache trace, called by the thread that owns generation. missing_mask
+ * bit i is set when ids[i] was not resident. frequency[e] is how many times a
+ * prefill chunk selected expert e in this layer. */
+void ds4_profile_pick(uint32_t layer, const int32_t *ids, uint32_t n_ids, uint32_t missing_mask);
+void ds4_profile_prefill_picks(uint32_t layer, const uint32_t *frequency, uint32_t n_expert);
+void ds4_profile_evict(uint32_t layer, uint32_t expert, uint32_t hotness, int counted);
 
 #else
 
@@ -68,17 +82,29 @@ static inline void ds4_profile_layer(uint32_t layer) { (void)layer; }
 #define GPU_COUNTERS_IMPLEMENTATION
 #include "ds4_gpu_counters.h"
 
-enum { DS4_PROFILE_BATCH, DS4_PROFILE_READ, DS4_PROFILE_WAIT, DS4_PROFILE_LAYER };
-enum { DS4_PROFILE_EVENT_CAP = 65536, DS4_PROFILE_LABEL = 32 };
+enum { DS4_PROFILE_BATCH, DS4_PROFILE_READ, DS4_PROFILE_WAIT, DS4_PROFILE_LAYER,
+       DS4_PROFILE_PICK, DS4_PROFILE_EVICT };
+enum { DS4_PROFILE_EVENT_CAP = 131072, DS4_PROFILE_LABEL = 32, DS4_PROFILE_PICK_IDS = 8,
+       DS4_PROFILE_PREFILL_CAP = 2048, DS4_PROFILE_EXPERT_CAP = 512 };
 
 typedef struct {
     uint8_t kind, keepalive;
     uint32_t layer;
     uint64_t t0, t1;            /* batch: commit, completion handler */
     uint64_t gpu0, gpu1;        /* batch: GPU start, end */
-    uint64_t kernel0, kernel1;  /* batch: driver start, end; read: offset, bytes */
+    uint64_t kernel0, kernel1;  /* batch: driver start, end; read: offset, bytes;
+                                 * pick: missing mask; evict: expert, hotness */
+    uint16_t ids[DS4_PROFILE_PICK_IDS];     /* pick: selected expert ids */
+    uint8_t n_ids;
     char label[DS4_PROFILE_LABEL];
 } ds4_profile_event;
+
+/* One prefill chunk's selections in one layer. */
+typedef struct {
+    uint32_t layer;
+    uint64_t t;
+    uint16_t count[DS4_PROFILE_EXPERT_CAP];  /* saturating */
+} ds4_profile_prefill;
 
 typedef struct { uint64_t t0, t1; } ds4_profile_span;
 
@@ -95,7 +121,8 @@ static struct {
     ds4_profile_event *events;      /* written by hooks under lock */
     ds4_profile_event *flush;       /* written under segment_lock */
     ds4_profile_span *spans;
-    uint32_t count;
+    ds4_profile_prefill *prefill, *prefill_flush;
+    uint32_t count, prefill_count;
     uint64_t dropped;
     ds4_profile_file tokens, detail;
     char request[128];
@@ -154,9 +181,12 @@ int ds4_profile_on(void) {
             g_profile.events = malloc(sizeof(ds4_profile_event) * DS4_PROFILE_EVENT_CAP);
             g_profile.flush = malloc(sizeof(ds4_profile_event) * DS4_PROFILE_EVENT_CAP);
             g_profile.spans = malloc(sizeof(ds4_profile_span) * DS4_PROFILE_EVENT_CAP);
+            g_profile.prefill = malloc(sizeof(ds4_profile_prefill) * DS4_PROFILE_PREFILL_CAP);
+            g_profile.prefill_flush = malloc(sizeof(ds4_profile_prefill) * DS4_PROFILE_PREFILL_CAP);
             /* 1/16 of the budget for segment lines, the rest for events; each
              * keeps one rotated generation. */
             ok = g_profile.events && g_profile.flush && g_profile.spans &&
+                g_profile.prefill && g_profile.prefill_flush &&
                 ds4_profile_open(&g_profile.tokens, dir, "tokens", (mb << 20) / 32) &&
                 ds4_profile_open(&g_profile.detail, dir, "events", (mb << 20) * 15 / 32);
         }
@@ -251,6 +281,57 @@ void ds4_profile_layer(uint32_t layer) {
     os_unfair_lock_unlock(&g_profile.lock);
 }
 
+void ds4_profile_pick(uint32_t layer, const int32_t *ids, uint32_t n_ids, uint32_t missing_mask) {
+    if (!ds4_profile_on() || !ids) return;
+    const uint64_t now = ds4_profile_now();
+    if (n_ids > DS4_PROFILE_PICK_IDS) n_ids = DS4_PROFILE_PICK_IDS;
+    os_unfair_lock_lock(&g_profile.lock);
+    ds4_profile_event *e = ds4_profile_slot();
+    if (e) {
+        e->kind = DS4_PROFILE_PICK;
+        e->layer = layer;
+        e->t0 = now;
+        e->kernel1 = missing_mask;
+        e->n_ids = (uint8_t)n_ids;
+        for (uint32_t i = 0; i < n_ids; i++) e->ids[i] = (uint16_t)ids[i];
+    }
+    os_unfair_lock_unlock(&g_profile.lock);
+}
+
+void ds4_profile_prefill_picks(uint32_t layer, const uint32_t *frequency, uint32_t n_expert) {
+    if (!ds4_profile_on() || !frequency) return;
+    const uint64_t now = ds4_profile_now();
+    if (n_expert > DS4_PROFILE_EXPERT_CAP) n_expert = DS4_PROFILE_EXPERT_CAP;
+    os_unfair_lock_lock(&g_profile.lock);
+    if (g_profile.prefill_count == DS4_PROFILE_PREFILL_CAP) {
+        g_profile.dropped++;
+    } else {
+        ds4_profile_prefill *p = &g_profile.prefill[g_profile.prefill_count++];
+        p->layer = layer;
+        p->t = now;
+        memset(p->count, 0, sizeof(p->count));
+        for (uint32_t i = 0; i < n_expert; i++)
+            p->count[i] = frequency[i] > UINT16_MAX ? UINT16_MAX : (uint16_t)frequency[i];
+    }
+    os_unfair_lock_unlock(&g_profile.lock);
+}
+
+void ds4_profile_evict(uint32_t layer, uint32_t expert, uint32_t hotness, int counted) {
+    if (!ds4_profile_on()) return;
+    const uint64_t now = ds4_profile_now();
+    os_unfair_lock_lock(&g_profile.lock);
+    ds4_profile_event *e = ds4_profile_slot();
+    if (e) {
+        e->kind = DS4_PROFILE_EVICT;
+        e->keepalive = counted != 0;
+        e->layer = layer;
+        e->t0 = now;
+        e->kernel0 = expert;
+        e->kernel1 = hotness;
+    }
+    os_unfair_lock_unlock(&g_profile.lock);
+}
+
 static int ds4_profile_span_cmp(const void *a, const void *b) {
     const ds4_profile_span *x = a, *y = b;
     return x->t0 < y->t0 ? -1 : x->t0 > y->t0;
@@ -287,8 +368,13 @@ static void ds4_profile_close(uint64_t now) {
     os_unfair_lock_lock(&g_profile.lock);
     const uint32_t n = g_profile.count;
     const uint64_t dropped = g_profile.dropped;
-    if (g_profile.open) memcpy(g_profile.flush, g_profile.events, sizeof(ds4_profile_event) * n);
+    const uint32_t n_prefill = g_profile.prefill_count;
+    if (g_profile.open) {
+        memcpy(g_profile.flush, g_profile.events, sizeof(ds4_profile_event) * n);
+        memcpy(g_profile.prefill_flush, g_profile.prefill, sizeof(ds4_profile_prefill) * n_prefill);
+    }
     g_profile.count = 0;
+    g_profile.prefill_count = 0;
     g_profile.dropped = 0;
     os_unfair_lock_unlock(&g_profile.lock);
     if (!g_profile.open || !g_profile.tokens.fp || !g_profile.detail.fp) return;
@@ -330,10 +416,35 @@ static void ds4_profile_close(uint64_t now) {
             else wait_gpu += e->t1 - e->t0;
             w = fprintf(fp, "{\"seg\":%llu,\"k\":\"wait\",\"label\":\"%s\",\"t0\":%.1f,\"t1\":%.1f}\n",
                 (unsigned long long)seg, e->label, ds4_profile_us(e->t0, t0), ds4_profile_us(e->t1, t0));
+        } else if (e->kind == DS4_PROFILE_PICK) {
+            char ids[DS4_PROFILE_PICK_IDS * 6 + 1];
+            int len = 0;
+            for (uint32_t j = 0; j < e->n_ids; j++)
+                len += snprintf(ids + len, sizeof(ids) - (size_t)len, j ? ",%u" : "%u", e->ids[j]);
+            ids[len] = 0;
+            w = fprintf(fp, "{\"seg\":%llu,\"k\":\"pick\",\"layer\":%u,\"t\":%.1f,\"ids\":[%s],\"miss\":%llu}\n",
+                (unsigned long long)seg, e->layer, ds4_profile_us(e->t0, t0), ids,
+                (unsigned long long)e->kernel1);
+        } else if (e->kind == DS4_PROFILE_EVICT) {
+            w = fprintf(fp, "{\"seg\":%llu,\"k\":\"evict\",\"layer\":%u,\"expert\":%llu,\"hot\":%llu,\"counted\":%d,\"t\":%.1f}\n",
+                (unsigned long long)seg, e->layer, (unsigned long long)e->kernel0,
+                (unsigned long long)e->kernel1, e->keepalive, ds4_profile_us(e->t0, t0));
         } else {
             w = fprintf(fp, "{\"seg\":%llu,\"k\":\"layer\",\"layer\":%u,\"t\":%.1f}\n",
                 (unsigned long long)seg, e->layer, ds4_profile_us(e->t0, t0));
         }
+        if (w > 0) g_profile.detail.bytes += (uint64_t)w;
+    }
+    for (uint32_t i = 0; i < n_prefill; i++) {
+        const ds4_profile_prefill *p = &g_profile.prefill_flush[i];
+        int w = fprintf(fp, "{\"seg\":%llu,\"k\":\"pfill\",\"layer\":%u,\"t\":%.1f,\"e\":[",
+            (unsigned long long)seg, p->layer, ds4_profile_us(p->t, t0));
+        for (uint32_t j = 0, first = 1; j < DS4_PROFILE_EXPERT_CAP; j++)
+            if (p->count[j]) { w += fprintf(fp, first ? "%u" : ",%u", j); first = 0; }
+        w += fprintf(fp, "],\"c\":[");
+        for (uint32_t j = 0, first = 1; j < DS4_PROFILE_EXPERT_CAP; j++)
+            if (p->count[j]) { w += fprintf(fp, first ? "%u" : ",%u", p->count[j]); first = 0; }
+        w += fprintf(fp, "]}\n");
         if (w > 0) g_profile.detail.bytes += (uint64_t)w;
     }
     fflush(fp);

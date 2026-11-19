@@ -15100,6 +15100,7 @@ static void ds4_gpu_stream_expert_cache_note_frequency_hotness(
     if (n_total_expert > DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
         n_total_expert = DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
     }
+    ds4_profile_prefill_picks(layer, frequency, n_total_expert);
     ds4_gpu_stream_expert_cache_maybe_decay_route_hotness();
     for (uint32_t expert = 0; expert < n_total_expert; expert++) {
         ds4_gpu_stream_expert_cache_note_route_hotness(layer,
@@ -15821,6 +15822,9 @@ static void ds4_gpu_stream_expert_cache_clear_entry_internal(
     if (ds4_gpu_stream_expert_cache_entry_inflight(e)) {
         return;
     }
+    ds4_profile_evict(layer, expert,
+                      g_stream_expert_cache_route_hotness[layer][expert],
+                      count_eviction);
 
     const uint64_t bytes = e->logical_bytes;
     ds4_gpu_stream_expert_evict_dontneed_range(e->model_map,
@@ -44015,6 +44019,10 @@ int ds4_gpu_routed_moe_one_tensor(
                         if (getenv("DS4_GLM_TP_DEBUG")) fprintf(stderr, "ds4: routed_moe_one silent return at line %d\n", 33105);
                         return 0;
                     }
+                }
+                if (use_stream_expert_cache) {
+                    ds4_profile_pick(layer_index, selected_ids, n_expert,
+                                     stream_expert_missing_mask);
                 }
             }
             if (use_stream_expert_cache) {
