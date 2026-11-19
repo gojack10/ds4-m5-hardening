@@ -427,6 +427,8 @@ void ds4_session_free(ds4_session *s);
 int ds4_session_v41_configure(ds4_session *s, const char *path,
     const unsigned char model_sha256[32], uint32_t site, float alpha,
     uint32_t capture_pos, uint64_t capture_layers);
+/* Select positive-only projection on an empty, configured V4.1 writer session. */
+int ds4_session_v41_writer_positive_only(ds4_session *s);
 int ds4_session_v41_writer_configure(ds4_session *s, const char *path,
     const unsigned char model_sha256[32], float alpha,
     uint32_t capture_pos, uint64_t capture_layers);

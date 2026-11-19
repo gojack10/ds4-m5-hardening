@@ -4972,6 +4972,7 @@ static NSString *ds4_gpu_full_source(void) {
         @[@"DS4_METAL_DSV41_SOURCE",      @"metal/dsv41.metal"],
         @[@"DS4_METAL_DSV4_ROPE_SOURCE",  @"metal/dsv4_rope.metal"],
         @[@"DS4_METAL_DSV4_MISC_SOURCE",  @"metal/dsv4_misc.metal"],
+        @[@"DS4_METAL_DSV4_DIRECTIONAL_POSITIVE_SOURCE", @"metal/dsv4_directional_positive.metal"],
         @[@"DS4_METAL_ARGSORT_SOURCE",    @"metal/argsort.metal"],
         @[@"DS4_METAL_CPY_SOURCE",        @"metal/cpy.metal"],
         @[@"DS4_METAL_CONCAT_SOURCE",     @"metal/concat.metal"],
@@ -33079,19 +33080,21 @@ typedef struct {
     float    scale;
 } ds4_gpu_directional_steering_project_args;
 
-int ds4_gpu_directional_steering_project_tensor(
+static int ds4_gpu_directional_steering_tensor(
         ds4_gpu_tensor       *x,
         const ds4_gpu_tensor *directions,
         uint32_t                layer,
         uint32_t                width,
         uint32_t                rows,
-        float                   scale) {
+        float                   scale,
+        bool                    positive_only) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!x || !directions || width == 0 || rows == 0 || scale == 0.0f) return 0;
 
     @autoreleasepool {
-        id<MTLComputePipelineState> pipeline =
-            ds4_gpu_get_pipeline("kernel_dsv4_directional_steering_project_f32");
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(positive_only ?
+            "kernel_dsv4_directional_steering_positive_f32" :
+            "kernel_dsv4_directional_steering_project_f32");
         if (!pipeline) return 0;
 
         id<MTLBuffer> xbuf = ds4_gpu_tensor_buffer(x);
@@ -33136,6 +33139,18 @@ int ds4_gpu_directional_steering_project_tensor(
     }
 
     return 1;
+}
+
+int ds4_gpu_directional_steering_project_tensor(
+        ds4_gpu_tensor *x, const ds4_gpu_tensor *directions,
+        uint32_t layer, uint32_t width, uint32_t rows, float scale) {
+    return ds4_gpu_directional_steering_tensor(x, directions, layer, width, rows, scale, false);
+}
+
+int ds4_gpu_directional_steering_positive_tensor(
+        ds4_gpu_tensor *x, const ds4_gpu_tensor *directions,
+        uint32_t layer, uint32_t width, uint32_t rows, float scale) {
+    return ds4_gpu_directional_steering_tensor(x, directions, layer, width, rows, scale, true);
 }
 
 static NSUInteger ds4_gpu_bin_threads(uint32_t width, id<MTLComputePipelineState> pipeline) {

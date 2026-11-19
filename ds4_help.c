@@ -233,6 +233,8 @@ static void print_steering(FILE *fp, const help_colors *c, ds4_help_tool tool) {
         "Load one f32 direction vector per layer.");
     if ((tool == DS4_HELP_DS4 || tool == DS4_HELP_SERVER))
         opt(fp, c, "--dir-steering-strength F", "V4.1 only: required finite alpha [-100,100]; site from DS41DIR. 0 disables edits.");
+    if (tool == DS4_HELP_SERVER)
+        opt(fp, c, "--dir-steering-positive-only", "V4.1 writer only: project positive directional components.");
     opt(fp, c, "--dir-steering-ffn F", "Apply steering after FFN outputs. Default with file: 1");
     opt(fp, c, "--dir-steering-attn F", "Apply steering after attention outputs. Default: 0");
     if (tool == DS4_HELP_SERVER)

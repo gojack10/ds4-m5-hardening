@@ -41127,6 +41127,7 @@ typedef struct {
     uint32_t capture_pos, site;
     unsigned char model_sha256[32];
     float alpha;
+    bool writer_positive_only;
 } ds41_intervention;
 
 typedef struct {
@@ -41980,9 +41981,14 @@ static bool ds41_writer_hook(ds41_gpu_graph *g, ds4_gpu_tensor *x,
                 (v->capture_pos - start) * bytes, bytes)) return false;
         v->captured |= bit;
     }
-    return !v->directions || v->alpha == 0 || !(v->layers & bit) ||
-        ds4_gpu_directional_steering_project_tensor(x, v->directions,
+    if (!v->directions || v->alpha == 0 || !(v->layers & bit)) return true;
+#if defined(__APPLE__)
+    if (v->writer_positive_only)
+        return ds4_gpu_directional_steering_positive_tensor(x, v->directions,
             layer, DS41_DIRECTION_WIDTH, rows, v->alpha);
+#endif
+    return ds4_gpu_directional_steering_project_tensor(x, v->directions,
+        layer, DS41_DIRECTION_WIDTH, rows, v->alpha);
 }
 
 static bool ds41_residual_hook(ds41_gpu_graph *g, ds4_gpu_tensor *x,
@@ -77630,6 +77636,20 @@ int ds4_session_v41_configure(ds4_session *s, const char *path,
     return 0;
 #else
     (void)s; (void)path; (void)model_sha256; (void)site; (void)alpha; (void)capture_pos; (void)capture_layers;
+    return 1;
+#endif
+}
+
+int ds4_session_v41_writer_positive_only(ds4_session *s) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (!s || !s->ds41_graph_ready || s->ds41_graph.pos ||
+        !s->ds41_graph.intervention ||
+        s->ds41_graph.intervention->site != DS41_SITE_WRITER ||
+        !s->ds41_graph.intervention->directions) return 1;
+    s->ds41_graph.intervention->writer_positive_only = true;
+    return 0;
+#else
+    (void)s;
     return 1;
 #endif
 }

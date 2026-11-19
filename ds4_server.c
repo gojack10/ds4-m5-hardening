@@ -17158,6 +17158,7 @@ typedef struct {
     int mixed_prefill_quantum;
     const char *v41_direction_file;
     bool v41_strength_set;
+    bool v41_positive_only;
     bool legacy_steering_scale_set;
     float v41_strength;
     uint32_t v41_site;
@@ -17177,7 +17178,7 @@ static int server_prepare_v41(server_config *cfg) {
                     !memcmp(magic, "DS41DIR\0", 8);
         fclose(fp);
     }
-    if (!versioned && !cfg->v41_strength_set) return 0;
+    if (!versioned && !cfg->v41_strength_set && !cfg->v41_positive_only) return 0;
     if (!path || !cfg->v41_strength_set || cfg->legacy_steering_scale_set) {
         fprintf(stderr, "ds4-server: V4.1 requires --dir-steering-file and explicit --dir-steering-strength; --dir-steering-ffn/attn are incompatible\n");
         return 2;
@@ -17213,7 +17214,13 @@ static int server_prepare_v41(server_config *cfg) {
         valid = ds41_direction_read(fp, header + 40, direction, &error);
     }
     if (fp) fclose(fp);
-    if (valid) cfg->v41_site = direction->site;
+    if (valid) {
+        cfg->v41_site = direction->site;
+        if (cfg->v41_positive_only && cfg->v41_site != DS41_SITE_WRITER) {
+            valid = false;
+            error = "positive-only steering requires a V4.1 writer direction";
+        }
+    }
     free(direction);
     if (!valid) {
         fprintf(stderr, "ds4-server: V4.1 direction rejected: %s\n", error);
@@ -17249,8 +17256,9 @@ static int server_verify_v41(server_config *cfg, ds4_engine *engine) {
         fprintf(stderr, "ds4-server: V4.1 direction rejected: %s\n", error ? error : "site changed since preflight");
         return 2;
     }
-    fprintf(stderr, "ds4-server: verified V4.1 %s steering, strength %g (all slots)\n",
-            cfg->v41_site == DS41_SITE_WRITER ? "writer" : "residual", (double)cfg->v41_strength);
+    fprintf(stderr, "ds4-server: verified V4.1 %s steering%s, strength %g (all slots)\n",
+            cfg->v41_site == DS41_SITE_WRITER ? "writer" : "residual",
+            cfg->v41_positive_only ? " positive-only" : "", (double)cfg->v41_strength);
     return 0;
 }
 
@@ -17258,8 +17266,9 @@ static int server_create_session(ds4_session **out, ds4_engine *engine,
                                   const server_config *cfg) {
     if (ds4_session_create(out, engine, cfg->ctx_size) != 0) return 1;
     if (cfg->v41_direction_file &&
-        ds4_session_v41_configure(*out, cfg->v41_direction_file, cfg->v41_digest,
-                                 cfg->v41_site, cfg->v41_strength, 0, 0) != 0) {
+        (ds4_session_v41_configure(*out, cfg->v41_direction_file, cfg->v41_digest,
+                                   cfg->v41_site, cfg->v41_strength, 0, 0) != 0 ||
+         (cfg->v41_positive_only && ds4_session_v41_writer_positive_only(*out) != 0))) {
         fprintf(stderr, "ds4-server: failed to configure V4.1 steering on session\n");
         ds4_session_free(*out);
         *out = NULL;
@@ -17588,6 +17597,8 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--dir-steering-strength")) {
             c.v41_strength = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);
             c.v41_strength_set = true;
+        } else if (!strcmp(arg, "--dir-steering-positive-only")) {
+            c.v41_positive_only = true;
         } else if (!strcmp(arg, "--dir-steering-ffn")) {
             c.engine.directional_steering_ffn = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);
             directional_steering_scale_set = true;

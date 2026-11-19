@@ -61,7 +61,7 @@ case "$model_id" in
             --metal --ssd-streaming --power 100 \
             --ssd-streaming-cache-experts 64GB --ctx 1000000 \
             --dir-steering-file "$STATE_DIR/adapters/pqhaz-1017-writer.ds41dir" \
-            --dir-steering-strength 1.0 --trace "$STATE_DIR/dsv4.trace" --port "$PORT"
+            --dir-steering-strength 2.5 --dir-steering-positive-only --trace "$STATE_DIR/dsv4.trace" --port "$PORT"
         ;;
     qwen3.8-flash-next)
         export DS4_QWEN4_YARN_FACTOR=4
