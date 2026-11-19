@@ -81251,6 +81251,19 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
                               top_p, min_p, rng, s->sample_probs);
 }
 
+int ds4_session_sample_excluding(ds4_session *s, int excluded_id, float temperature,
+                                 int top_k, float top_p, float min_p, uint64_t *rng) {
+    if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    if (excluded_id < 0 || excluded_id >= (int)DS4_N_VOCAB)
+        return ds4_session_sample(s, temperature, top_k, top_p, min_p, rng);
+    const float saved = s->logits[excluded_id];
+    s->logits[excluded_id] = DS4_NEG_INF;
+    const int token = sample_top_p_min_p(s->logits, DS4_N_VOCAB, temperature, top_k,
+                                         top_p, min_p, rng, s->sample_probs);
+    s->logits[excluded_id] = saved;
+    return token;
+}
+
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
     if (!s || !out || k <= 0) return 0;
     if (k > (int)DS4_N_VOCAB) k = (int)DS4_N_VOCAB;

@@ -10722,6 +10722,7 @@ struct server {
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
     bool enable_cors;
+    bool block_reasoning_repeats;
     pthread_mutex_t tool_mu;
     pthread_mutex_t kv_mu;
     pthread_mutex_t inference_mu;
@@ -13273,6 +13274,7 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
 }
 
 #include "ds4_reasoning_guard.h"
+#include "ds4_reasoning_repeat.h"
 
 typedef struct {
     bool inside;
@@ -15340,6 +15342,7 @@ decode_again:
     int last_decode_log_completion = 0;
     thinking_state thinking = thinking_state_from_prompt(&j->req);
     ds4_reasoning_guard reasoning_guard = {0};
+    ds4_reasoning_repeat reasoning_repeat = {0};
     bool reasoning_runaway = false;
     bool guard_tool_span = false;
     const bool thinking_gates_tool_markers = ds4_think_mode_enabled(j->req.think_mode);
@@ -15393,9 +15396,20 @@ decode_again:
             temperature = 0.0f;
         }
         const int eos_token = ds4_token_eos(s->engine);
+        /* An exact cycle in reasoning cannot be left by sampling once min-p
+         * keeps only the cycle token: withhold it for this step and go on. */
+        int repeat_period = 0;
+        const int repeat_token = s->block_reasoning_repeats && !j->req.ignore_eos ?
+            reasoning_repeat_next(&reasoning_repeat, &repeat_period) : -1;
+        if (repeat_token >= 0)
+            trace_event(s, trace_id, "reasoning repeat blocked: period=%d token=%d ordinal=%d",
+                        repeat_period, repeat_token, completion + recovery_completion);
         int token = j->req.ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session,
                                             j->req.think_mode) :
+            repeat_token >= 0 ?
+            ds4_session_sample_excluding(slot->session, repeat_token, temperature,
+                                         top_k, top_p, min_p, &rng) :
             ds4_session_sample(slot->session, temperature, top_k,
                                top_p, min_p, &rng);
         if (token < 0) {
@@ -15512,11 +15526,13 @@ decode_again:
              * a seemingly valid tool call. The ordinary parser owns that span. */
             size_t guard_scan = text.len > piece_len + 80 ? text.len - piece_len - 80 : 0;
             if (find_any_tool_start(text.ptr + guard_scan)) guard_tool_span = true;
-            int loop_period = reasoning_guard_feed(&reasoning_guard, token, piece, piece_len,
-                j->req.kind == REQ_CHAT &&
+            const bool plain_reasoning = j->req.kind == REQ_CHAT &&
                 j->req.model_syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41 &&
-                was_thinking && thinking.inside,
-                guard_tool_span || dsml_decode_state_is_tool(dsml_tracker.decode));
+                was_thinking && thinking.inside;
+            const bool tool_span = guard_tool_span || dsml_decode_state_is_tool(dsml_tracker.decode);
+            reasoning_repeat_feed(&reasoning_repeat, token, plain_reasoning, tool_span);
+            int loop_period = reasoning_guard_feed(&reasoning_guard, token, piece, piece_len,
+                plain_reasoning, tool_span);
             if (loop_period) {
                 reasoning_runaway = true;
                 finish = "error";
@@ -17154,6 +17170,7 @@ typedef struct {
     bool disable_exact_dsml_tool_replay;
     int tool_memory_max_ids;
     bool enable_cors;
+    bool block_reasoning_repeats;
     int batched_sessions;
     int mixed_prefill_quantum;
     const char *v41_direction_file;
@@ -17538,6 +17555,8 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_cache.boundary_align_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-reject-different-quant")) {
             c.kv_cache_reject_different_quant = true;
+        } else if (!strcmp(arg, "--block-reasoning-repeats")) {
+            c.block_reasoning_repeats = true;
         } else if (!strcmp(arg, "--disable-exact-dsml-tool-replay")) {
             c.disable_exact_dsml_tool_replay = true;
         } else if (!strcmp(arg, "--tool-memory-max-ids")) {
@@ -17809,6 +17828,7 @@ int main(int argc, char **argv) {
     s.last_prefill_slot = slot_count - 1;
     s.default_tokens = cfg.default_tokens;
     s.disable_exact_dsml_tool_replay = cfg.disable_exact_dsml_tool_replay;
+    s.block_reasoning_repeats = cfg.block_reasoning_repeats;
     s.tool_mem.max_entries = cfg.tool_memory_max_ids;
     s.enable_cors = cfg.enable_cors;
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
