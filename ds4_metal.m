@@ -38272,6 +38272,38 @@ int ds4_gpu_dsv41_indexer_pack(ds4_gpu_tensor *packed,
     }
 }
 
+int ds4_gpu_dsv41_indexer_scores_bf16(ds4_gpu_tensor *scores, const ds4_gpu_tensor *q,
+                                      const ds4_gpu_tensor *weights, const ds4_gpu_tensor *keys,
+                                      uint32_t source_rows, uint32_t start, uint32_t ratio) {
+    if ((ratio != 1u && ratio != 2u) || !source_rows || source_rows > INT32_MAX ||
+        (start + 1u) / ratio > source_rows || !ds4_gpu_dsv41_tensor_ops_available()) return 0;
+    const ds4_gpu_tensor *tensors[] = {scores, q, weights, keys};
+    const uint64_t bytes[] = {(uint64_t)source_rows * 4u, 32u * 128u * 2u, 32u * 4u,
+        (((uint64_t)source_rows + 63u) & ~UINT64_C(63)) * 128u * 2u};
+    for (uint32_t i = 0; i < 4; i++)
+        if (!tensors[i] || !ds4_gpu_tensor_buffer(tensors[i]) || ds4_gpu_tensor_bytes(tensors[i]) < bytes[i])
+            return 0;
+    @autoreleasepool {
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_dsv41_indexer_scores_bf16");
+        if (!pipeline) return 0;
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        id<MTLComputeCommandEncoder> enc = cb ? ds4_gpu_compute_encoder(cb) : nil;
+        if (!enc) return 0;
+        const uint32_t args[] = {source_rows, 1u, start, ratio};
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:args length:sizeof(args) atIndex:0];
+        const ds4_gpu_tensor *t[] = {q, weights, keys, scores};
+        for (unsigned i = 0; i < 4; i++)
+            [enc setBuffer:ds4_gpu_tensor_buffer(t[i]) offset:ds4_gpu_tensor_offset(t[i]) atIndex:i + 1];
+        [enc setThreadgroupMemoryLength:32u * 64u * sizeof(float) atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)source_rows + 63u) / 64u, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        return ds4_gpu_finish_command_buffer(cb, owned, "V4.1 bf16 tensor index scores");
+    }
+}
+
 int ds4_gpu_dsv41_indexer_scores_packed(ds4_gpu_tensor *scores,
                                       const ds4_gpu_tensor *q,
                                       const ds4_gpu_tensor *weights,

@@ -594,6 +594,46 @@ kernel void kernel_dsv41_indexer_pack(
     if (!tid) flags[group] = valid[0] && valid[1] && valid[2] && valid[3];
 }
 
+/* Single-token decode scores over the bf16 index-key view (antirez/ds4 #1285):
+ * 64 keys per threadgroup through the tensor API. The view and the query hold
+ * FP4 values exactly, so this is the packed path's bf16 arithmetic without a
+ * pack. The view is padded to whole 64-row tiles. */
+kernel void kernel_dsv41_indexer_scores_bf16(
+        constant uint4 &args,
+        device const bfloat *q, device const float *weights,
+        device const bfloat *keys, device float *scores,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int HEADS = 32, KEYS = 64, DIM = 128;
+    const uint width = args.x, token = group.y, row0 = group.x * KEYS;
+    const uint visible = (args.z + token + 1u) / args.w;
+    if (row0 >= visible) {
+        if (tid < KEYS && row0 + tid < width)
+            scores[(ulong)token * width + row0 + tid] = -INFINITY;
+        return;
+    }
+    matmul2d<matmul2d_descriptor(HEADS, KEYS, DIM, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroups<4>> mm;
+    auto result = tensor(scratch, dextents<int32_t, 2>(KEYS, HEADS));
+    auto query = tensor((device bfloat *)q + (ulong)token * HEADS * DIM,
+                         dextents<int32_t, 2>(DIM, HEADS));
+    auto key = tensor((device bfloat *)keys + (ulong)row0 * DIM,
+                       dextents<int32_t, 2>(DIM, KEYS));
+    auto dots = mm.template get_destination_cooperative_tensor<decltype(query), decltype(key), float>();
+    for (uint16_t i = 0; i < dots.get_capacity(); i++)
+        if (dots.is_valid_element(i)) dots[i] = 0;
+    mm.run(query, key, dots);
+    dots.store(result);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < KEYS && row0 + tid < width) {
+        float sum = 0;
+        for (uint h = 0; h < HEADS; h++)
+            sum += max(scratch[h * KEYS + tid] * (1.0f / 64.0f), 0.0f) * weights[token * HEADS + h];
+        scores[(ulong)token * width + row0 + tid] = row0 + tid < visible ? sum : -INFINITY;
+    }
+}
+
 kernel void kernel_dsv41_indexer_scores_packed(
         constant uint4 &args, constant uint2 &range,
         device const float *q, device const float *weights,

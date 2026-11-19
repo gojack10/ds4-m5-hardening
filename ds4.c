@@ -41102,6 +41102,7 @@ static uint32_t ds41_carry_cap(uint32_t ctx) {
     X(pool_kv, DS4_N_HEAD_DIM) X(pool_score, DS4_N_HEAD_DIM) \
     X(index_q, DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM) \
     X(index_k, DS4_N_INDEXER_HEAD_DIM) X(index_weights, DS4_N_INDEXER_HEAD) \
+    X(index_q_bf16, DS4_N_INDEXER_HEAD * DS4_N_INDEXER_HEAD_DIM / 2u) \
     X(index_scores, DS41_INDEX_BATCH * g->ctx) X(selected_comp, DS4_N_INDEXER_TOP_K) \
     X(index_packed, ds4_gpu_dsv41_indexer_packed_bytes(g->ctx, g->prefill_cap) / 4u) \
     X(selected_kv, DS4_N_INDEXER_TOP_K * DS4_N_HEAD_DIM) \
@@ -41440,7 +41441,13 @@ static DS4_MAYBE_UNUSED bool ds41_graph_alloc(ds41_gpu_graph *g, const ds4_model
         g->previous_score[i] = ds4_gpu_tensor_alloc(512u * sizeof(float));
         if (!g->compressed[i] || !g->index_cache[i] || !g->previous_kv[i] || !g->previous_score[i]) goto fail;
 #ifdef __APPLE__
-        if (ds41_index_bf16_on() && !(g->index_bf16[i] = ds4_gpu_tensor_alloc(cap * 128u * sizeof(uint16_t))))
+        /* whole 64-row tiles for the tensor decode scorer; zeroed padding */
+        static const uint16_t zero_rows[63u * 128u];
+        const uint64_t view_rows = (cap + 63u) & ~UINT64_C(63);
+        if (ds41_index_bf16_on() &&
+            (!(g->index_bf16[i] = ds4_gpu_tensor_alloc(view_rows * 128u * sizeof(uint16_t))) ||
+             !ds4_gpu_tensor_write(g->index_bf16[i], cap * 128u * sizeof(uint16_t), zero_rows,
+                                   (view_rows - cap) * 128u * sizeof(uint16_t))))
             goto fail;
 #endif
     }
@@ -41844,6 +41851,21 @@ static bool ds41_index_bf16_store(ds41_gpu_graph *g, uint32_t owner, uint32_t fi
     return true;
 #endif
 }
+#ifdef __APPLE__
+/* Decode scores of every visible row through the tensor API from the bf16
+ * view (antirez/ds4 #1285); false leaves the row to the SIMD scorer.
+ * DS4_METAL_DISABLE_V41_SCORE_TENSOR=1 keeps the SIMD scorer. */
+static bool ds41_index_score_tensor(ds41_gpu_graph *g, uint32_t owner, uint32_t n_comp,
+                                    uint32_t pos, uint32_t ratio) {
+    static int off = -1;
+    return g->index_bf16_ok && g->index_bf16[owner] && ds4_gpu_dsv41_tensor_ops_available() &&
+        !metal_graph_env_flag("DS4_METAL_DISABLE_V41_SCORE_TENSOR", &off) &&
+        ds4_gpu_dsv41_index_keys_bf16(g->index_q_bf16, g->index_q, 0, DS4_N_INDEXER_HEAD, NULL) &&
+        ds4_gpu_dsv41_indexer_scores_bf16(g->index_scores, g->index_q_bf16, g->index_weights,
+                                          g->index_bf16[owner], n_comp, pos, ratio);
+}
+#endif
+
 /* A restore brings f32 keys from a save: rebuild the views and keep them
  * only if every live key is bf16-exact; otherwise decode scores the f32
  * cache until the next reset. */
@@ -42195,7 +42217,8 @@ static bool ds41_attention_select_published(ds41_gpu_graph *g, const ds4_model *
         if (il > 20 && n_comp > 2048u * 8u && g->score_selected_blocks) {
             if (!ds4_gpu_dsv41_indexer_score_blocks(g->index_scores, g->index_q, g->index_weights,
                     g->index_cache[owner], g->block_selected, n_comp, 2048u)) return false;
-        } else if (!ds4_gpu_dsv41_indexer_score_row(g->index_scores, g->index_q, g->index_weights, g->index_cache[owner],
+        } else if (!ds41_index_score_tensor(g, owner, n_comp, pos, ratio) &&
+                   !ds4_gpu_dsv41_indexer_score_row(g->index_scores, g->index_q, g->index_weights, g->index_cache[owner],
                                              g->index_bf16_ok ? g->index_bf16[owner] : NULL, n_comp)) return false;
 #else
 #ifndef DS4_ROCM_BUILD
