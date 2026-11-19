@@ -75419,6 +75419,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     (e->ssd_streaming_prefill_headroom_bytes / expert_bytes));
             }
         }
+        /* Hash-routed layers pick experts by table lookup from the token, so
+         * the decode recorder must not write which experts they used. */
+        ds4_profile_set_token_routed_layers(DS4_N_HASH_LAYER);
+        for (uint32_t il = 0; il < DS4_N_HASH_LAYER && il < DS4_N_LAYER; il++) {
+            const ds4_layer_weights *l = &e->weights.layer[il];
+            const ds4_tensor *exps[] = {l->ffn_gate_exps, l->ffn_up_exps, l->ffn_down_exps};
+            for (uint32_t j = 0; j < 3; j++) {
+                if (exps[j]) ds4_profile_withhold_read_range(exps[j]->abs_offset, exps[j]->bytes);
+            }
+        }
 #endif
 #if defined(__APPLE__)
         /* Keep the weights used by every token from competing with streamed

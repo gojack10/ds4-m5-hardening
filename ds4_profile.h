@@ -13,7 +13,9 @@
  *   events.jsonl  one line per event, joined to tokens.jsonl by "seg"
  *
  * Both files rotate once to NAME.1.jsonl at a size cap, so the directory stays
- * near DS4_PROFILE_MAX_MB (default 1024). No prompt or output text is written.
+ * near DS4_PROFILE_MAX_MB (default 1024). No prompt or output text is written,
+ * and nothing a token could be looked up from: layers that pick experts by
+ * table lookup from the token are recorded without expert ids or read offsets.
  *
  * events.jsonl also carries the expert-cache trace: the experts each layer
  * selected and which of them were not resident ("pick"), the per-expert
@@ -54,6 +56,13 @@ void ds4_profile_layer(uint32_t layer);
 void ds4_profile_pick(uint32_t layer, const int32_t *ids, uint32_t n_ids, uint32_t missing_mask);
 void ds4_profile_prefill_picks(uint32_t layer, const uint32_t *frequency, uint32_t n_expert);
 void ds4_profile_evict(uint32_t layer, uint32_t expert, uint32_t hotness, int counted);
+
+/* Token-routed layers (below n_layers) pick experts by table lookup from the
+ * token: their picks and evictions are written without expert ids, their
+ * prefill counts are not written, and a read that starts inside a withheld
+ * file range is written without its offset. Set once, before generation. */
+void ds4_profile_set_token_routed_layers(uint32_t n_layers);
+void ds4_profile_withhold_read_range(uint64_t offset, uint64_t bytes);
 
 #else
 
@@ -133,6 +142,22 @@ static struct {
 
 uint64_t ds4_profile_now(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+enum { DS4_PROFILE_WITHHELD_RANGES = 16 };
+static uint32_t g_profile_token_routed_layers;
+static struct { uint64_t offset, bytes; } g_profile_withheld[DS4_PROFILE_WITHHELD_RANGES];
+static uint32_t g_profile_withheld_count;
+
+void ds4_profile_set_token_routed_layers(uint32_t n_layers) {
+    g_profile_token_routed_layers = n_layers;
+}
+
+void ds4_profile_withhold_read_range(uint64_t offset, uint64_t bytes) {
+    if (bytes == 0 || g_profile_withheld_count == DS4_PROFILE_WITHHELD_RANGES) return;
+    g_profile_withheld[g_profile_withheld_count].offset = offset;
+    g_profile_withheld[g_profile_withheld_count].bytes = bytes;
+    g_profile_withheld_count++;
 }
 
 static void ds4_profile_text(char *dst, size_t cap, const char *src) {
@@ -243,6 +268,13 @@ void ds4_profile_batch(uint64_t commit_ns, const char *label, int keepalive,
 
 void ds4_profile_read(uint64_t t0, uint64_t t1, uint64_t offset, uint64_t bytes) {
     if (!ds4_profile_on()) return;
+    for (uint32_t i = 0; i < g_profile_withheld_count; i++) {
+        if (offset >= g_profile_withheld[i].offset &&
+            offset - g_profile_withheld[i].offset < g_profile_withheld[i].bytes) {
+            offset = 0;
+            break;
+        }
+    }
     os_unfair_lock_lock(&g_profile.lock);
     ds4_profile_event *e = ds4_profile_slot();
     if (e) {
@@ -285,6 +317,7 @@ void ds4_profile_pick(uint32_t layer, const int32_t *ids, uint32_t n_ids, uint32
     if (!ds4_profile_on() || !ids) return;
     const uint64_t now = ds4_profile_now();
     if (n_ids > DS4_PROFILE_PICK_IDS) n_ids = DS4_PROFILE_PICK_IDS;
+    if (layer < g_profile_token_routed_layers) n_ids = 0;
     os_unfair_lock_lock(&g_profile.lock);
     ds4_profile_event *e = ds4_profile_slot();
     if (e) {
@@ -299,7 +332,7 @@ void ds4_profile_pick(uint32_t layer, const int32_t *ids, uint32_t n_ids, uint32
 }
 
 void ds4_profile_prefill_picks(uint32_t layer, const uint32_t *frequency, uint32_t n_expert) {
-    if (!ds4_profile_on() || !frequency) return;
+    if (!ds4_profile_on() || !frequency || layer < g_profile_token_routed_layers) return;
     const uint64_t now = ds4_profile_now();
     if (n_expert > DS4_PROFILE_EXPERT_CAP) n_expert = DS4_PROFILE_EXPERT_CAP;
     os_unfair_lock_lock(&g_profile.lock);
@@ -326,7 +359,7 @@ void ds4_profile_evict(uint32_t layer, uint32_t expert, uint32_t hotness, int co
         e->keepalive = counted != 0;
         e->layer = layer;
         e->t0 = now;
-        e->kernel0 = expert;
+        e->kernel0 = layer < g_profile_token_routed_layers ? UINT64_MAX : expert;
         e->kernel1 = hotness;
     }
     os_unfair_lock_unlock(&g_profile.lock);
@@ -426,8 +459,11 @@ static void ds4_profile_close(uint64_t now) {
                 (unsigned long long)seg, e->layer, ds4_profile_us(e->t0, t0), ids,
                 (unsigned long long)e->kernel1);
         } else if (e->kind == DS4_PROFILE_EVICT) {
-            w = fprintf(fp, "{\"seg\":%llu,\"k\":\"evict\",\"layer\":%u,\"expert\":%llu,\"hot\":%llu,\"counted\":%d,\"t\":%.1f}\n",
-                (unsigned long long)seg, e->layer, (unsigned long long)e->kernel0,
+            char expert[24] = "null";
+            if (e->kernel0 != UINT64_MAX)
+                snprintf(expert, sizeof(expert), "%llu", (unsigned long long)e->kernel0);
+            w = fprintf(fp, "{\"seg\":%llu,\"k\":\"evict\",\"layer\":%u,\"expert\":%s,\"hot\":%llu,\"counted\":%d,\"t\":%.1f}\n",
+                (unsigned long long)seg, e->layer, expert,
                 (unsigned long long)e->kernel1, e->keepalive, ds4_profile_us(e->t0, t0));
         } else {
             w = fprintf(fp, "{\"seg\":%llu,\"k\":\"layer\",\"layer\":%u,\"t\":%.1f}\n",
