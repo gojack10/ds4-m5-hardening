@@ -8,7 +8,8 @@
  * boundary as numeric JSONL:
  *
  *   tokens.jsonl  one line per segment (prefill or token) with where its wall
- *                 time went
+ *                 time went, plus the GPU's average clock, active share and
+ *                 power over the segment (ds4_gpu_counters.h)
  *   events.jsonl  one line per event, joined to tokens.jsonl by "seg"
  *
  * Both files rotate once to NAME.1.jsonl at a size cap, so the directory stays
@@ -63,6 +64,9 @@ static inline void ds4_profile_layer(uint32_t layer) { (void)layer; }
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#define GPU_COUNTERS_IMPLEMENTATION
+#include "ds4_gpu_counters.h"
 
 enum { DS4_PROFILE_BATCH, DS4_PROFILE_READ, DS4_PROFILE_WAIT, DS4_PROFILE_LAYER };
 enum { DS4_PROFILE_EVENT_CAP = 65536, DS4_PROFILE_LABEL = 32 };
@@ -276,6 +280,10 @@ static double ds4_profile_us(uint64_t t, uint64_t origin) {
 /* Close the open segment at `now` and write it. Events recorded outside a
  * segment (idle keepalives) are discarded. */
 static void ds4_profile_close(uint64_t now) {
+    /* Read at every boundary so each reading spans exactly one segment; the
+     * read is inside prof_us. */
+    gpu_counters_reading clock = {0, 0, -1, 0};
+    const int have_clock = gpu_counters_read(&clock);
     os_unfair_lock_lock(&g_profile.lock);
     const uint32_t n = g_profile.count;
     const uint64_t dropped = g_profile.dropped;
@@ -345,19 +353,28 @@ static void ds4_profile_close(uint64_t now) {
 
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
+    char gpu_clock[96] = "\"gpu_mhz\":null,\"gpu_active\":null,\"gpu_w\":null";
+    if (have_clock) {
+        if (clock.watts >= 0)
+            snprintf(gpu_clock, sizeof(gpu_clock), "\"gpu_mhz\":%.0f,\"gpu_active\":%.3f,\"gpu_w\":%.2f",
+                     clock.mhz, clock.active, clock.watts);
+        else
+            snprintf(gpu_clock, sizeof(gpu_clock), "\"gpu_mhz\":%.0f,\"gpu_active\":%.3f,\"gpu_w\":null",
+                     clock.mhz, clock.active);
+    }
     const uint64_t prof = ds4_profile_now() - now;
     const int w = fprintf(g_profile.tokens.fp,
         "{\"seg\":%llu,\"k\":\"%s\",\"req\":\"%s\",\"completion\":%d,\"pos\":%d,\"ts\":%lld.%03ld,"
         "\"wall_ms\":%.3f,\"gpu_ms\":%.3f,\"read_ms\":%.3f,\"busy_ms\":%.3f,\"idle_ms\":%.3f,"
         "\"gpu_sum_ms\":%.3f,\"read_sum_ms\":%.3f,\"read_mb\":%.2f,\"gpu_wait_ms\":%.3f,"
         "\"engram_wait_ms\":%.3f,\"queue_ms\":%.3f,\"batches\":%u,\"reads\":%u,\"waits\":%u,"
-        "\"events\":%u,\"dropped\":%llu,\"prof_us\":%.1f}\n",
+        "\"events\":%u,\"dropped\":%llu,%s,\"prof_us\":%.1f}\n",
         (unsigned long long)seg, g_profile.open == 2 ? "token" : "prefill", g_profile.request,
         g_profile.completion, g_profile.pos, (long long)ts.tv_sec, ts.tv_nsec / 1000000,
         wall / 1e6, gpu / 1e6, read / 1e6, busy / 1e6, wall > busy ? (wall - busy) / 1e6 : 0.0,
         gpu_sum / 1e6, read_sum / 1e6, read_bytes / 1048576.0, wait_gpu / 1e6,
         wait_other / 1e6, queue / 1e6, batches, reads, waits, n,
-        (unsigned long long)dropped, prof / 1e3);
+        (unsigned long long)dropped, gpu_clock, prof / 1e3);
     if (w > 0) g_profile.tokens.bytes += (uint64_t)w;
     fflush(g_profile.tokens.fp);
     ds4_profile_rotate(&g_profile.tokens);
