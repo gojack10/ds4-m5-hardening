@@ -848,6 +848,15 @@ static int g_model_fd = -1;
 /* Second descriptor on the model file, opened with F_NOCACHE, for streamed
  * expert reads. -1 when those reads go through the file cache. */
 static int g_stream_expert_uncached_fd = -1;
+/* An F_NOCACHE read still goes through the file cache unless its file offset
+ * and its destination are both aligned to this. Reads that are not go to an
+ * aligned staging buffer first. */
+#define DS4_METAL_STREAM_EXPERT_UNCACHED_ALIGN 4096u
+#define DS4_METAL_STREAM_EXPERT_STAGING_BYTES (4u << 20)
+#define DS4_METAL_STREAM_EXPERT_STAGING_MAX 32u
+static uint8_t *g_stream_expert_staging[DS4_METAL_STREAM_EXPERT_STAGING_MAX];
+static uint32_t g_stream_expert_staging_free;
+static pthread_mutex_t g_stream_expert_staging_lock = PTHREAD_MUTEX_INITIALIZER;
 static const void *g_model_map_ptr;
 static uint64_t g_model_map_size;
 static uint64_t g_model_mapped_offset;
@@ -14068,6 +14077,32 @@ static uint32_t ds4_gpu_stream_expert_pread_thread_count(uint32_t n_tasks) {
     return threads;
 }
 
+static uint8_t *ds4_gpu_stream_expert_staging_take(void) {
+    uint8_t *p = NULL;
+    pthread_mutex_lock(&g_stream_expert_staging_lock);
+    if (g_stream_expert_staging_free != 0) {
+        p = g_stream_expert_staging[--g_stream_expert_staging_free];
+    }
+    pthread_mutex_unlock(&g_stream_expert_staging_lock);
+    if (!p) {
+        void *mem = NULL;
+        if (posix_memalign(&mem, 16384, DS4_METAL_STREAM_EXPERT_STAGING_BYTES) == 0) {
+            p = mem;
+        }
+    }
+    return p;
+}
+
+static void ds4_gpu_stream_expert_staging_give(uint8_t *p) {
+    pthread_mutex_lock(&g_stream_expert_staging_lock);
+    if (g_stream_expert_staging_free < DS4_METAL_STREAM_EXPERT_STAGING_MAX) {
+        g_stream_expert_staging[g_stream_expert_staging_free++] = p;
+        p = NULL;
+    }
+    pthread_mutex_unlock(&g_stream_expert_staging_lock);
+    free(p);
+}
+
 static int ds4_gpu_stream_expert_pread_into(
         uint64_t  offset,
         uint64_t  len,
@@ -14090,6 +14125,38 @@ static int ds4_gpu_stream_expert_pread_into(
     const uint64_t read_start = ds4_profile_now();
     uint64_t pos = 0;
     int ok = 1;
+
+    /* Read the enclosing aligned range into staging, then copy the slice. */
+    const uint64_t align = DS4_METAL_STREAM_EXPERT_UNCACHED_ALIGN;
+    const uint64_t head = offset & (align - 1);
+    uint8_t *staging = NULL;
+    if (g_stream_expert_uncached_fd >= 0 &&
+        (head != 0 || ((uintptr_t)dst & (align - 1)) != 0) &&
+        len <= DS4_METAL_STREAM_EXPERT_STAGING_BYTES - 2 * align) {
+        staging = ds4_gpu_stream_expert_staging_take();
+    }
+    if (staging) {
+        const uint64_t need = head + len;
+        const uint64_t span = (need + align - 1) & ~(align - 1);
+        uint64_t got = 0;
+        while (got < need) {
+            ssize_t nread;
+            do {
+                nread = pread(fd,
+                              staging + got,
+                              (size_t)(span - got),
+                              (off_t)(offset - head + got));
+            } while (nread < 0 && errno == EINTR);
+            if (nread <= 0) break;
+            got += (uint64_t)nread;
+        }
+        if (got >= need) {
+            memcpy(dst, staging + head, (size_t)len);
+            pos = len;
+        }
+        ds4_gpu_stream_expert_staging_give(staging);
+    }
+    /* Aligned slices, and any slice staging could not serve. */
     while (pos < len) {
         const uint64_t rem = len - pos;
         const size_t want = rem > (uint64_t)SSIZE_MAX ? (size_t)SSIZE_MAX : (size_t)rem;
