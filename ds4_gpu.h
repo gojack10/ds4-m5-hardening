@@ -408,6 +408,9 @@ void ds4_gpu_set_streaming_expert_cache_decode_extension(uint32_t experts);
 void ds4_gpu_stream_expert_cache_extend_for_decode(void);
 int ds4_gpu_stream_expert_cache_release_decode_extension(void);
 void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes);
+/* Streamed expert reads that skip the file cache; the streaming cache already
+ * keeps the only copy that is read again. Call after ds4_gpu_set_model_fd(). */
+void ds4_gpu_set_streaming_expert_uncached_read(bool enabled);
 int ds4_gpu_qwen4_conv_stream_rows_tensor(
         ds4_gpu_tensor *x, ds4_gpu_tensor *hist_pool,
         const void *model_map, uint64_t model_size, uint64_t weight_offset,

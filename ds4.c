@@ -75545,6 +75545,14 @@ static int ds4_engine_open_internal(ds4_engine **out,
             }
         }
         (void)ds4_gpu_set_model_fd(e->model.fd);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+        /* Measured on V4.1 only: the file cache held the newest 15 GiB of
+         * expert reads and 0.3% of reads landed on one of those copies. */
+        ds4_gpu_set_streaming_expert_uncached_read(
+                e->ssd_streaming &&
+                DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 &&
+                getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_UNCACHED_READ") == NULL);
+#endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         if (e->backend == DS4_BACKEND_CUDA &&
             !load_slice && !tp_shard && !e->ssd_streaming && !ds4_model_is_qwen4()) {

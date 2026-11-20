@@ -18,6 +18,8 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/param.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
@@ -843,6 +845,9 @@ static id<MTLBuffer> g_moe_q4_up_slots_buffer;
 static id<MTLBuffer> g_moe_q4_down_slots_buffer;
 static id<MTLBuffer> g_attn_out_group_ids_buffer;
 static int g_model_fd = -1;
+/* Second descriptor on the model file, opened with F_NOCACHE, for streamed
+ * expert reads. -1 when those reads go through the file cache. */
+static int g_stream_expert_uncached_fd = -1;
 static const void *g_model_map_ptr;
 static uint64_t g_model_map_size;
 static uint64_t g_model_mapped_offset;
@@ -12485,6 +12490,10 @@ void ds4_gpu_cleanup(void) {
         g_moe_q4_down_slots_buffer = nil;
         g_attn_out_group_ids_buffer = nil;
         g_model_fd = -1;
+        if (g_stream_expert_uncached_fd >= 0) {
+            close(g_stream_expert_uncached_fd);
+            g_stream_expert_uncached_fd = -1;
+        }
         g_model_map_ptr = NULL;
         g_model_map_size = 0;
         g_model_mapped_offset = 0;
@@ -13454,6 +13463,37 @@ int ds4_gpu_set_model_fd(int fd) {
     return 1;
 }
 
+/*
+ * The streaming expert cache keeps its own copy of every expert it reads, so
+ * the file cache's copy of the same bytes is never read again: it only takes
+ * memory the expert cache and other processes could use. Reads through this
+ * descriptor skip the file cache. Call after ds4_gpu_set_model_fd().
+ */
+void ds4_gpu_set_streaming_expert_uncached_read(bool enabled) {
+    if (g_stream_expert_uncached_fd >= 0) {
+        close(g_stream_expert_uncached_fd);
+        g_stream_expert_uncached_fd = -1;
+    }
+#if defined(F_NOCACHE) && defined(F_GETPATH)
+    if (!enabled || g_model_fd < 0) return;
+    char path[MAXPATHLEN];
+    struct stat model_st, st;
+    if (fcntl(g_model_fd, F_GETPATH, path) != 0) return;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    if (fstat(g_model_fd, &model_st) != 0 || fstat(fd, &st) != 0 ||
+        st.st_dev != model_st.st_dev || st.st_ino != model_st.st_ino ||
+        fcntl(fd, F_NOCACHE, 1) != 0) {
+        close(fd);
+        return;
+    }
+    g_stream_expert_uncached_fd = fd;
+    fprintf(stderr, "ds4: streaming expert reads bypass the file cache\n");
+#else
+    (void)enabled;
+#endif
+}
+
 static int ds4_gpu_model_views_cover_range(
         const void *model_map,
         uint64_t    model_size,
@@ -13890,6 +13930,8 @@ static void ds4_gpu_stream_expert_readahead_range(uint64_t offset, uint64_t len)
     if (!ds4_gpu_stream_expert_readahead_enabled() || g_model_fd < 0 || len == 0) {
         return;
     }
+    /* The hint fetches into the file cache, which uncached reads skip. */
+    if (g_stream_expert_uncached_fd >= 0) return;
 
 #if defined(F_RDADVISE)
     const int timing = ds4_gpu_stream_expert_timing_summary_enabled();
@@ -14042,6 +14084,8 @@ static int ds4_gpu_stream_expert_pread_into(
         return 0;
     }
 
+    const int fd = g_stream_expert_uncached_fd >= 0 ?
+        g_stream_expert_uncached_fd : g_model_fd;
     const double t0 = ds4_gpu_now_ms();
     const uint64_t read_start = ds4_profile_now();
     uint64_t pos = 0;
@@ -14051,7 +14095,7 @@ static int ds4_gpu_stream_expert_pread_into(
         const size_t want = rem > (uint64_t)SSIZE_MAX ? (size_t)SSIZE_MAX : (size_t)rem;
         ssize_t nread;
         do {
-            nread = pread(g_model_fd, dst + pos, want, (off_t)(offset + pos));
+            nread = pread(fd, dst + pos, want, (off_t)(offset + pos));
         } while (nread < 0 && errno == EINTR);
         if (nread <= 0) {
             ok = 0;
