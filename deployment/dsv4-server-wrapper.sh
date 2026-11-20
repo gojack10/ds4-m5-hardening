@@ -56,6 +56,9 @@ case "$model_id" in
         export DS4_METAL_STREAMING_SLAB_RESIDENCY=1
         export DS4_PROFILE_DIR="$STATE_DIR/profile"
         export DS4_ENGRAM_PARALLEL_DECODE=1
+        # GiB the expert cache borrows during decode beyond the prefill
+        # reserve. 10 fills the engine's GPU working-set rule at --ctx 1000000.
+        export DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_EXTRA_GIB=10
         # Machine state beside the recorder; exec keeps this shell's PID, and
         # launchd stops the logger with the engine's job.
         "$DS4_DIR/deployment/machine-log.sh" "$$" </dev/null >/dev/null 2>&1 &

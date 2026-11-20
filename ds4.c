@@ -75415,8 +75415,25 @@ static int ds4_engine_open_internal(ds4_engine **out,
             uint64_t expert_bytes = 0;
             if (ds4_streaming_routed_expert_bytes(&e->weights, &expert_bytes) &&
                 expert_bytes != 0) {
+                /* Memory beyond the prefill reserve that only decode borrows.
+                 * It is released with the reserve before a layer-major
+                 * prefill, so prefill's own peak does not move. */
+                uint64_t extension_bytes = e->ssd_streaming_prefill_headroom_bytes;
+                const char *extra =
+                    getenv("DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_EXTRA_GIB");
+                if (extra && extra[0]) {
+                    char *end = NULL;
+                    const unsigned long long gib = strtoull(extra, &end, 10);
+                    if (end && *end == '\0' && gib <= 64ull) {
+                        extension_bytes += (uint64_t)gib << 30;
+                    } else {
+                        fprintf(stderr,
+                                "ds4: ignoring DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_EXTRA_GIB=%s\n",
+                                extra);
+                    }
+                }
                 ds4_gpu_set_streaming_expert_cache_decode_extension((uint32_t)
-                    (e->ssd_streaming_prefill_headroom_bytes / expert_bytes));
+                    (extension_bytes / expert_bytes));
             }
         }
         /* Hash-routed layers pick experts by table lookup from the token, so
