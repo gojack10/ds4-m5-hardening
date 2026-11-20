@@ -2663,6 +2663,10 @@ struct ds4_metal_stream_expert_split_args {
     uint32_t accumulate;
 };
 
+// Set in active_mask beside the six slot bits: the kernel does nothing unless
+// every pick has an address. Must match ds4_metal.m.
+#define DS4_STREAM_EXPERT_SPLIT_REQUIRE_ALL 0x100u
+
 struct ds4_metal_args_mul_mm_id_map0 {
     int32_t  ne02;
     int32_t  ne10;
@@ -4278,6 +4282,16 @@ kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_f32(
     const int idx  = tgpig.z % args.nei0;
     if ((split.active_mask & (1u << (uint)idx)) == 0) {
         return;
+    }
+    if ((split.active_mask & DS4_STREAM_EXPERT_SPLIT_REQUIRE_ALL) != 0) {
+        device const int32_t *picks = (device const int32_t *)(ids + iid1 * args.nbi1);
+        for (int slot = 0; slot < args.nei0; slot++) {
+            const int32_t pick = picks[slot];
+            if (pick < 0 || pick >= args.ne02 || pick >= 384 ||
+                gate_addrs[(uint)pick] == 0 || up_addrs[(uint)pick] == 0) {
+                return;
+            }
+        }
     }
 
     tgpig.z = 0;
@@ -6514,6 +6528,15 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_masked_f32(
     device const char *token_src1 = src1 + (uint64_t)token * args.nb12;
     device const int32_t *token_ids =
         (device const int32_t *)(ids + (uint64_t)token * args.nbi1);
+    if ((split.active_mask & DS4_STREAM_EXPERT_SPLIT_REQUIRE_ALL) != 0) {
+        for (int slot = 0; slot < 6; slot++) {
+            const int32_t pick = token_ids[slot];
+            if (pick < 0 || pick >= args.ne02 || pick >= 384 ||
+                addrs[(uint)pick] == 0) {
+                return;
+            }
+        }
+    }
 
     float sumf[nr0] = {0.f};
 

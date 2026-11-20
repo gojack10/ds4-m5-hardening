@@ -6019,6 +6019,10 @@ typedef struct {
     uint32_t accumulate;
 } ds4_gpu_stream_expert_split_args;
 
+/* Set in active_mask beside the six slot bits: the kernel does nothing unless
+ * every pick has an address. Must match metal/moe.metal. */
+#define DS4_METAL_STREAM_EXPERT_SPLIT_REQUIRE_ALL 0x100u
+
 typedef struct {
     int32_t  ne02;
     int32_t  ne10;
@@ -42872,9 +42876,9 @@ static bool ds4_gpu_mxfp4_moe_decode_nsg1_enabled(uint32_t n_tokens) {
 /* Expert run-ahead keeps streamed decode queued past a layer's pick readback.
  * The routed kernels are committed before the host has read the picks: they
  * take the ids from the router's output and the weights from the layer's
- * address table, and skip an expert whose address is zero. The host reads the
- * picks behind the GPU. A pick that was not cached sends the layer through the
- * stop-and-load path, which rewrites every output of the skipped kernels. */
+ * address table, and do nothing when any pick's address is zero. The host
+ * reads the picks behind the GPU. A pick that was not cached sends the layer
+ * through the stop-and-load path, which writes every output of the kernels. */
 static int ds4_gpu_stream_expert_runahead_requested(void) {
     static int disabled = -1;
     if (disabled < 0) {
@@ -44166,8 +44170,12 @@ int ds4_gpu_routed_moe_one_tensor(
                         .write_clamped = 0,
                         .clamp_value = clamp,
                     };
+                    /* All or nothing: with a pick missing the layer is run
+                     * again after the load, so the kernels exit at once and
+                     * the load does not wait behind work that is discarded. */
                     const ds4_gpu_stream_expert_split_args runahead_split_args = {
-                        .active_mask = 0x3fu,
+                        .active_mask = 0x3fu |
+                            DS4_METAL_STREAM_EXPERT_SPLIT_REQUIRE_ALL,
                         .accumulate = 0u,
                     };
                     if (!ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
