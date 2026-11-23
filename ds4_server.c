@@ -10603,10 +10603,15 @@ typedef struct {
     char origin[64];
 } server_activity;
 
+#include "ds4_reasoning_repeat.h"
+
 struct server_slot {
     server *srv;
     int id;
     ds4_session *session;
+    /* Reasoning tokens of the reply being decoded; kept here so the
+     * buffers are allocated once instead of once per request. */
+    ds4_reasoning_repeat reasoning_repeat;
     live_tool_state responses_live;
     live_tool_state anthropic_live;
     visible_live_state thinking_live;
@@ -13323,7 +13328,8 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
                                 bool tools, bool thinking,
                                 bool dsml_start, bool dsml_end,
                                 double decode_t0,
-                                double *last_t, int *last_completion) {
+                                double *last_t, int *last_completion,
+                                const ds4_reasoning_repeat *repeat) {
     const double now = now_sec();
     const double elapsed = now - decode_t0;
     const double interval_s = now - *last_t;
@@ -13337,8 +13343,14 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
     char flags[80];
     log_flags(flags, sizeof(flags), responses_protocol,
               tools, thinking, dsml_start, dsml_end);
+    /* Counts only, so a live reply shows the repeat penalty acting without
+     * any of its text reaching the log. */
+    char repeats[64] = "";
+    if (repeat->penalized_steps)
+        snprintf(repeats, sizeof(repeats), " repeat_penalized=%d repeat_max_count=%d",
+                 repeat->penalized_steps, repeat->max_count);
     server_log(DS4_LOG_GENERATION,
-               "ds4-server: %s ctx=%s gen=%d%s%s decoding chunk=%.2f t/s avg=%.2f t/s %.3fs",
+               "ds4-server: %s ctx=%s gen=%d%s%s decoding chunk=%.2f t/s avg=%.2f t/s %.3fs%s",
                kind == REQ_CHAT ? "chat" : "completion",
                ctx,
                completion,
@@ -13346,13 +13358,13 @@ static void log_decode_progress(req_kind kind, int prompt_tokens, int completion
                flags,
                chunk_tps,
                avg_tps,
-               elapsed);
+               elapsed,
+               repeats);
     *last_t = now;
     *last_completion = completion;
 }
 
 #include "ds4_reasoning_guard.h"
-#include "ds4_reasoning_repeat.h"
 
 typedef struct {
     bool inside;
@@ -15420,7 +15432,7 @@ decode_again:
     int last_decode_log_completion = 0;
     thinking_state thinking = thinking_state_from_prompt(&j->req);
     ds4_reasoning_guard reasoning_guard = {0};
-    ds4_reasoning_repeat reasoning_repeat = {0};
+    reasoning_repeat_reset(&slot->reasoning_repeat);
     bool reasoning_runaway = false;
     bool guard_tool_span = false;
     const bool thinking_gates_tool_markers = ds4_think_mode_enabled(j->req.think_mode);
@@ -15475,20 +15487,18 @@ decode_again:
             temperature = 0.0f;
         }
         const int eos_token = ds4_token_eos(s->engine);
-        /* An exact cycle in reasoning cannot be left by sampling once min-p
-         * keeps only the cycle token: withhold it for this step and go on. */
-        int repeat_period = 0;
-        const int repeat_token = s->block_reasoning_repeats && !j->req.ignore_eos ?
-            reasoning_repeat_next(&reasoning_repeat, &repeat_period) : -1;
-        if (repeat_token >= 0)
-            trace_event(s, trace_id, "reasoning repeat blocked: period=%d token=%d ordinal=%d",
-                        repeat_period, repeat_token, completion + recovery_completion);
+        /* Reasoning cannot leave a repeated phrase by sampling once min-p
+         * keeps only the token that continues it: lower the logits of tokens
+         * that already followed this context twice, then go on. */
+        ds4_logit_penalty repeat_penalties[DS4_MAX_LOGIT_PENALTIES];
+        const int repeat_penalty_count = s->block_reasoning_repeats && !j->req.ignore_eos ?
+            reasoning_repeat_penalties(&slot->reasoning_repeat, repeat_penalties) : 0;
         int token = j->req.ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session,
                                             j->req.think_mode) :
-            repeat_token >= 0 ?
-            ds4_session_sample_excluding(slot->session, repeat_token, temperature,
-                                         top_k, top_p, min_p, &rng) :
+            repeat_penalty_count ?
+            ds4_session_sample_penalized(slot->session, repeat_penalties, repeat_penalty_count,
+                                         temperature, top_k, top_p, min_p, &rng) :
             ds4_session_sample(slot->session, temperature, top_k,
                                top_p, min_p, &rng);
         if (token < 0) {
@@ -15609,7 +15619,8 @@ decode_again:
                 j->req.model_syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41 &&
                 was_thinking && thinking.inside;
             const bool tool_span = guard_tool_span || dsml_decode_state_is_tool(dsml_tracker.decode);
-            reasoning_repeat_feed(&reasoning_repeat, token, plain_reasoning, tool_span);
+            if (s->block_reasoning_repeats)
+                reasoning_repeat_feed(&slot->reasoning_repeat, token, plain_reasoning, tool_span);
             int loop_period = reasoning_guard_feed(&reasoning_guard, token, piece, piece_len,
                 plain_reasoning, tool_span);
             if (loop_period) {
@@ -15765,7 +15776,8 @@ decode_again:
                                     saw_tool_end,
                                     decode_t0,
                                     &last_decode_log_t,
-                                    &last_decode_log_completion);
+                                    &last_decode_log_completion,
+                                    &slot->reasoning_repeat);
                 next_decode_log += 50;
             }
 
@@ -15970,7 +15982,8 @@ decode_again:
                             saw_tool_end,
                             decode_t0,
                             &last_decode_log_t,
-                            &last_decode_log_completion);
+                            &last_decode_log_completion,
+                            &slot->reasoning_repeat);
     }
 
     if (j->req.stream && !structured_stream && text.len > plain_stream_pos) {
@@ -17457,6 +17470,7 @@ static void server_close_resources(server *s) {
         live_tool_state_free(&slot->responses_live);
         live_tool_state_free(&slot->anthropic_live);
         visible_live_free(&slot->thinking_live);
+        reasoning_repeat_free(&slot->reasoning_repeat);
         free(slot->live_text);
         if (slot->session) ds4_session_free(slot->session);
         pthread_mutex_destroy(&slot->activity_mu);

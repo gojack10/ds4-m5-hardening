@@ -81336,16 +81336,18 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
                               top_p, min_p, rng, s->sample_probs);
 }
 
-int ds4_session_sample_excluding(ds4_session *s, int excluded_id, float temperature,
-                                 int top_k, float top_p, float min_p, uint64_t *rng) {
+int ds4_session_sample_penalized(ds4_session *s, const ds4_logit_penalty *penalties, int count,
+                                 float temperature, int top_k, float top_p, float min_p,
+                                 uint64_t *rng) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
-    if (excluded_id < 0 || excluded_id >= (int)DS4_N_VOCAB)
-        return ds4_session_sample(s, temperature, top_k, top_p, min_p, rng);
-    const float saved = s->logits[excluded_id];
-    s->logits[excluded_id] = DS4_NEG_INF;
+    float saved[DS4_MAX_LOGIT_PENALTIES];
+    for (int i = 0; i < count; i++) {
+        saved[i] = s->logits[penalties[i].id];
+        s->logits[penalties[i].id] -= penalties[i].penalty;
+    }
     const int token = sample_top_p_min_p(s->logits, DS4_N_VOCAB, temperature, top_k,
                                          top_p, min_p, rng, s->sample_probs);
-    s->logits[excluded_id] = saved;
+    for (int i = 0; i < count; i++) s->logits[penalties[i].id] = saved[i];
     return token;
 }
 

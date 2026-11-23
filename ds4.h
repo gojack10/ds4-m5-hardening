@@ -534,9 +534,17 @@ int ds4_session_argmax_ignoring_eos(ds4_session *s,
 int ds4_sample_logits(const float *logits, int n_vocab, float temperature,
                       int top_k, float top_p, float min_p, uint64_t *rng);
 int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng);
-/* Same sampling with one token withheld for this step; the logits row is restored. */
-int ds4_session_sample_excluding(ds4_session *s, int excluded_id, float temperature,
-                                 int top_k, float top_p, float min_p, uint64_t *rng);
+#define DS4_MAX_LOGIT_PENALTIES 32
+typedef struct {
+    int id;
+    float penalty;
+} ds4_logit_penalty;
+/* Same sampling with each penalty subtracted from its token's logit for this
+ * step; the logits row is restored. Ids are distinct vocabulary tokens and
+ * count is at most DS4_MAX_LOGIT_PENALTIES. */
+int ds4_session_sample_penalized(ds4_session *s, const ds4_logit_penalty *penalties, int count,
+                                 float temperature, int top_k, float top_p, float min_p,
+                                 uint64_t *rng);
 #ifdef DS4_TEST_HOOKS
 /* Teacher-force a V4.1 verification block, returning logits after each token. */
 int ds4_test_ds41_verify_tokens(ds4_session *s, const int *tokens, int count,
