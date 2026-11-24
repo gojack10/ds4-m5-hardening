@@ -43768,6 +43768,13 @@ static uint32_t ds41_prefill_count(const ds41_gpu_graph *g, uint32_t remaining) 
         minimum = 1024u;
 #endif
     if (remaining < minimum) return 1;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    /* Read a substantial long text tail with its main sweep rather than
+     * streaming the same expert layers again just for the tail. */
+    if (g->streaming && g->tp_world == 1 && !g->image_count && g->prefill_cap >= 2048u &&
+        remaining > 8192u && remaining <= g->carry_cap && remaining % 2048u >= 256u &&
+        !getenv("DS4_METAL_DISABLE_V41_WIDE_PREFILL")) return remaining;
+#endif
 #if !defined(DS4_ROCM_BUILD)
     /* Keep a medium SSD append in one layer sweep without changing its
      * 2048-row arithmetic partitions. Tiny tails retain the exact row path. */
