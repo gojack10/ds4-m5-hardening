@@ -59,6 +59,12 @@ case "$model_id" in
         # GiB the expert cache borrows during decode beyond the prefill
         # reserve. 10 fills the engine's GPU working-set rule at --ctx 1000000.
         export DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_EXTRA_GIB=10
+        # GiB of that borrowed cache a long prompt read leaves in place. The
+        # read's memory peak sat 6-10 GiB under decode's on November 24.
+        export DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_PREFILL_KEEP_GIB=8
+        # One log line per layer of each long prompt read: time waiting for
+        # the layer to load, and time on the GPU.
+        export DS4_METAL_GRAPH_PREFILL_PROFILE=1
         # Machine state beside the recorder; exec keeps this shell's PID, and
         # launchd stops the logger with the engine's job.
         "$DS4_DIR/deployment/machine-log.sh" "$$" </dev/null >/dev/null 2>&1 &
