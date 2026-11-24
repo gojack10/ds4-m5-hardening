@@ -884,6 +884,9 @@ static uint32_t g_stream_expert_cache_budget_override;
  * releasing it frees whole buffers. */
 static uint32_t g_stream_expert_cache_decode_extension;
 static uint32_t g_stream_expert_cache_extension_active;
+/* Extension slots a layer-major prefill leaves cached. The sweep maps two
+ * layers of experts, which is less than the whole extension. */
+static uint32_t g_stream_expert_cache_extension_prefill_keep;
 static uint64_t g_stream_expert_cache_hits;
 static uint64_t g_stream_expert_cache_misses;
 static uint64_t g_stream_expert_cache_evictions;
@@ -4875,6 +4878,10 @@ void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
 
 void ds4_gpu_set_streaming_expert_cache_decode_extension(uint32_t experts) {
     g_stream_expert_cache_decode_extension = experts;
+}
+
+void ds4_gpu_set_streaming_expert_cache_decode_extension_prefill_keep(uint32_t experts) {
+    g_stream_expert_cache_extension_prefill_keep = experts;
 }
 
 void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes) {
@@ -16163,33 +16170,50 @@ static void ds4_gpu_stream_expert_cache_clear_all(int reset_stats) {
 
 void ds4_gpu_stream_expert_cache_extend_for_decode(void) {
     const uint32_t base = ds4_gpu_stream_expert_cache_requested_budget();
-    if (g_stream_expert_cache_extension_active != 0 ||
-        g_stream_expert_cache_decode_extension == 0 ||
+    if (g_stream_expert_cache_extension_active >=
+            g_stream_expert_cache_decode_extension ||
         base == 0 ||
         !ds4_gpu_stream_expert_slab_enabled()) {
         return;
     }
+    /* A prefill may have kept part of the extension. */
+    const uint32_t before = ds4_gpu_stream_expert_cache_configured_budget();
     g_stream_expert_cache_extension_active =
         g_stream_expert_cache_decode_extension;
     fprintf(stderr,
             "ds4: streaming expert cache extended for decode: %u -> %u experts\n",
-            base,
+            before,
             ds4_gpu_stream_expert_cache_configured_budget());
 }
 
 /*
  * Returns the extension's memory before a layer-major prefill needs it. The
- * experts stored in extension slots are dropped whichever they are: the
+ * experts stored in released slots are dropped whichever they are: the
  * prefill that follows rebuilds the cache anyway, and freeing whole slabs
- * needs no copying.
+ * needs no copying. Up to `keep` extension slots stay cached, rounded down
+ * to the whole slabs that fit, so their experts need no second read.
  */
-int ds4_gpu_stream_expert_cache_release_decode_extension(void) {
+static int ds4_gpu_stream_expert_cache_release_decode_extension_keeping(
+        uint32_t keep) {
     if (g_stream_expert_cache_extension_active == 0) return 1;
+    const uint32_t base = ds4_gpu_stream_expert_cache_requested_budget();
+    uint32_t kept = 0;
+    for (uint32_t slab = 0;
+         keep != 0 && slab < g_stream_expert_cache_slab_count;
+         slab++) {
+        const uint32_t start = g_stream_expert_cache_slab_start_slot[slab];
+        const uint32_t end =
+            start + g_stream_expert_cache_slab_slot_count[slab];
+        if (start < base) continue;
+        if (end - base > keep) break;
+        kept = end - base;
+    }
+    if (kept >= g_stream_expert_cache_extension_active) return 1;
+    const uint32_t first_released = base + kept;
     const double t0 = ds4_gpu_now_ms();
     if (!ds4_gpu_synchronize()) return 0;
     ds4_gpu_stream_expert_pending_load_clear();
-    const uint32_t base = ds4_gpu_stream_expert_cache_requested_budget();
-    g_stream_expert_cache_extension_active = 0;
+    g_stream_expert_cache_extension_active = kept;
 
     uint32_t dropped = 0;
     uint32_t in_use = 0;
@@ -16202,7 +16226,7 @@ int ds4_gpu_stream_expert_cache_release_decode_extension(void) {
              expert++) {
             ds4_gpu_stream_expert_cache_entry *e =
                 &g_stream_expert_cache[layer][expert];
-            if (!e->valid || !e->slab_backed || e->slab_slot < base) continue;
+            if (!e->valid || !e->slab_backed || e->slab_slot < first_released) continue;
             ds4_gpu_stream_expert_cache_clear_entry_internal(layer,
                                                              expert,
                                                              1,
@@ -16223,7 +16247,7 @@ int ds4_gpu_stream_expert_cache_release_decode_extension(void) {
     uint32_t n_free = 0;
     for (uint32_t i = 0; i < g_stream_expert_cache_free_slot_count; i++) {
         const uint32_t slot = g_stream_expert_cache_free_slots[i];
-        if (slot < base) g_stream_expert_cache_free_slots[n_free++] = slot;
+        if (slot < first_released) g_stream_expert_cache_free_slots[n_free++] = slot;
     }
     g_stream_expert_cache_free_slot_count = n_free;
 
@@ -16233,7 +16257,7 @@ int ds4_gpu_stream_expert_cache_release_decode_extension(void) {
             const uint32_t slab = g_stream_expert_cache_slab_count - 1;
             const uint32_t start = g_stream_expert_cache_slab_start_slot[slab];
             const uint32_t count = g_stream_expert_cache_slab_slot_count[slab];
-            if (start < base) break;
+            if (start < first_released) break;
             for (uint32_t slot = start; slot < start + count; slot++) {
                 (void)ds4_gpu_stream_expert_slab_unlock_slot(slot);
             }
@@ -16252,11 +16276,21 @@ int ds4_gpu_stream_expert_cache_release_decode_extension(void) {
     }
     fprintf(stderr,
             "ds4: decode cache extension released for prefill: %u experts "
-            "dropped, %.2f GiB freed in %.1f ms\n",
+            "dropped, %.2f GiB freed in %.1f ms, %u slots kept\n",
             dropped,
             (double)bytes / 1073741824.0,
-            ds4_gpu_now_ms() - t0);
+            ds4_gpu_now_ms() - t0,
+            kept);
     return 1;
+}
+
+int ds4_gpu_stream_expert_cache_release_decode_extension(void) {
+    return ds4_gpu_stream_expert_cache_release_decode_extension_keeping(0);
+}
+
+int ds4_gpu_stream_expert_cache_release_decode_extension_for_prefill(void) {
+    return ds4_gpu_stream_expert_cache_release_decode_extension_keeping(
+            g_stream_expert_cache_extension_prefill_keep);
 }
 
 static int ds4_gpu_stream_expert_cache_is_protected(

@@ -75434,6 +75434,23 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 }
                 ds4_gpu_set_streaming_expert_cache_decode_extension((uint32_t)
                     (extension_bytes / expert_bytes));
+                /* GiB of the extension a layer-major prefill leaves cached.
+                 * The sweep's memory peak sits below decode's, so releasing
+                 * everything returns more than the sweep uses. */
+                const char *keep =
+                    getenv("DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_PREFILL_KEEP_GIB");
+                if (keep && keep[0]) {
+                    char *end = NULL;
+                    const unsigned long long gib = strtoull(keep, &end, 10);
+                    if (end && *end == '\0' && gib <= 64ull) {
+                        ds4_gpu_set_streaming_expert_cache_decode_extension_prefill_keep(
+                            (uint32_t)(((uint64_t)gib << 30) / expert_bytes));
+                    } else {
+                        fprintf(stderr,
+                                "ds4: ignoring DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_PREFILL_KEEP_GIB=%s\n",
+                                keep);
+                    }
+                }
             }
         }
         /* Hash-routed layers pick experts by table lookup from the token, so
@@ -80246,7 +80263,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
             /* A layer sweep needs the expert headroom that decode borrowed. */
             if (layer_major && !short_count)
-                (void)ds4_gpu_stream_expert_cache_release_decode_extension();
+                (void)ds4_gpu_stream_expert_cache_release_decode_extension_for_prefill();
 #endif
             if (getenv("DS4_FREEZE_DIR"))
                 fprintf(stderr, "FREEZE_PREFILL session=%p from=%d count=%u total=%d\n",

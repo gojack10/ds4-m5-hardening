@@ -407,6 +407,10 @@ void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts);
 void ds4_gpu_set_streaming_expert_cache_decode_extension(uint32_t experts);
 void ds4_gpu_stream_expert_cache_extend_for_decode(void);
 int ds4_gpu_stream_expert_cache_release_decode_extension(void);
+/* A layer-major prefill needs less than the whole extension: these keep up
+ * to `experts` of its slots cached across the sweep, in whole slabs. */
+void ds4_gpu_set_streaming_expert_cache_decode_extension_prefill_keep(uint32_t experts);
+int ds4_gpu_stream_expert_cache_release_decode_extension_for_prefill(void);
 void ds4_gpu_set_streaming_expert_cache_expert_bytes(uint64_t bytes);
 /* Streamed expert reads that skip the file cache; the streaming cache already
  * keeps the only copy that is read again. Call after ds4_gpu_set_model_fd(). */
