@@ -35220,7 +35220,7 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
         static int fast_iq2_nsg = -1;
         if (fast_iq2_mode < 0) {
             const char *e = getenv("DS4_METAL_IQ2_FAST_MODE");
-            fast_iq2_mode = (e && *e) ? atoi(e) : 2;
+            fast_iq2_mode = (e && *e) ? atoi(e) : 0;
             const char *en = getenv("DS4_METAL_IQ2_FAST_NSG");
             fast_iq2_nsg = (en && *en) ? atoi(en) : (fast_iq2_mode == 2 ? 4 : 2);
             if (fast_iq2_nsg != 2 && fast_iq2_nsg != 4) fast_iq2_nsg = 4;
@@ -35312,7 +35312,7 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(
         static int fast_q2k_nsg = -1;
         if (fast_q2k_mode < 0) {
             const char *e = getenv("DS4_METAL_Q2K_FAST_MODE");
-            fast_q2k_mode = (e && *e) ? atoi(e) : 1;
+            fast_q2k_mode = (e && *e) ? atoi(e) : 0;
             const char *en = getenv("DS4_METAL_Q2K_FAST_NSG");
             fast_q2k_nsg = (en && *en) ? atoi(en) : 4;
             if (fast_q2k_nsg != 2 && fast_q2k_nsg != 4) fast_q2k_nsg = 4;
