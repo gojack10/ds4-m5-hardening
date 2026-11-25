@@ -1477,6 +1477,9 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 // M5 decode specialization: time-slice all 32 split-K workgroups through eight
 // physical simdgroups, then reduce through the same 32-lane topology without a
 // device partial buffer. The host gate fixes the exact F16 512-wide geometry.
+// HEADS (V4.1 decode) writes bf16-rounded, inverse-roped heads matching
+// ds4_flash_attn_vec_reduce_row<true> bit-for-bit.
+template <bool HEADS = false>
 static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
         constant ds4_metal_args_flash_attn_ext_vec & args,
         device const char * q,
@@ -1489,7 +1492,8 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
         threadgroup  char * shmem,
         uint head,
         ushort tiisg,
-        ushort sgitg) {
+        ushort sgitg,
+        device const float2 * rope_tab = nullptr) {
     constexpr short NW = 32;
     constexpr short C = 32;
     constexpr short NSG = 8;
@@ -1706,7 +1710,26 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
                 (float4)partial_plane[(uint)lane * 33u + (uint)out_lane];
             const float4 reduced = simd_sum(materialized * reduce_ms);
             if (lane == 0) {
-                dst4[quadrant * NW + out_lane] = reduced * reduce_inv;
+                const short i = quadrant * NW + out_lane;
+                if (!HEADS) {
+                    dst4[i] = reduced * reduce_inv;
+                } else {
+                    const float4 t = reduced * reduce_inv;
+                    float4 r = float4(ds4_bf16_round(t.x), ds4_bf16_round(t.y),
+                                      ds4_bf16_round(t.z), ds4_bf16_round(t.w));
+                    if (i >= DV4 - 16) {
+                        const short p0 = 2 * (i - (DV4 - 16));
+                        const float2 c0 = rope_tab[p0];
+                        const float2 c1 = rope_tab[p0 + 1];
+                        const float s0 = -c0.y, s1 = -c1.y;
+                        const float re0 = r.x, im0 = r.y, re1 = r.z, im1 = r.w;
+                        r.x = ds4_bf16_round(fma(re0, c0.x, -(im0 * s0)));
+                        r.y = ds4_bf16_round(fma(im0, c0.x, re0 * s0));
+                        r.z = ds4_bf16_round(fma(re1, c1.x, -(im1 * s1)));
+                        r.w = ds4_bf16_round(fma(im1, c1.x, re1 * s1));
+                    }
+                    dst4[i] = r;
+                }
             }
         }
 

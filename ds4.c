@@ -41921,7 +41921,8 @@ static bool ds41_hc_mix(ds41_gpu_graph *g, const ds4_model *m,
         g->hc_attn_deferred = false;
         /* Only the single-node scalar path has a whole 1280->32768 query.
          * Its mixer output is not needed until after that query's attention. */
-        if (g->scalar_decode && g->tp_world == 1 && !g->quality && !g->streaming && !g->imatrix &&
+        if (g->scalar_decode && g->tp_world == 1 && !g->quality &&
+            (!g->streaming || !getenv("DS4_METAL_DISABLE_V41_STREAM_DEFERRED_HC")) && !g->imatrix &&
             fn->type == DS4_TENSOR_F16 && norm->type == DS4_TENSOR_F32 &&
             l->attn_q_b->type == DS4_TENSOR_Q8_0 && l->attn_q_b->dim[0] == 1280 &&
             l->attn_q_b->dim[1] == 32768 &&
@@ -41993,6 +41994,27 @@ static bool ds41_attention_low(ds41_gpu_graph *g, const ds4_model *m,
 
 static bool ds41_writer_enabled(const ds41_gpu_graph *g) {
     return g->intervention && g->intervention->site == DS41_SITE_WRITER;
+}
+
+static bool ds41_writer_active_layer(const ds41_gpu_graph *g, uint32_t layer,
+                                     uint32_t start, uint32_t rows) {
+    const ds41_intervention *v = g->intervention;
+    if (!v || v->site != DS41_SITE_WRITER) return false;
+    const uint64_t bit = UINT64_C(1) << layer;
+    if (v->capture && (v->capture_layers & bit) &&
+        v->capture_pos >= start && v->capture_pos - start < rows) {
+        return true;
+    }
+    return v->directions != NULL && v->alpha != 0.0f && (v->layers & bit) != 0;
+}
+
+static bool ds41_writer_capture_here(const ds41_gpu_graph *g, uint32_t layer,
+                                     uint32_t start, uint32_t rows) {
+    const ds41_intervention *v = g->intervention;
+    if (!v || v->site != DS41_SITE_WRITER || !v->capture) return false;
+    const uint64_t bit = UINT64_C(1) << layer;
+    return (v->capture_layers & bit) &&
+           v->capture_pos >= start && v->capture_pos - start < rows;
 }
 
 static bool ds41_writer_hook(ds41_gpu_graph *g, ds4_gpu_tensor *x,
@@ -42378,7 +42400,7 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
         !ds41_attention_select(g, m, l, il)) return false;
 #ifdef __APPLE__
     /* with this step's RoPE table, the scalar decode's reduce writes the heads the low projection reads */
-    const bool arm = !projected && g->tp_world == 1 && g->rope_tab_pos == pos + 1u && !ds41_writer_enabled(g);
+    const bool arm = !projected && g->tp_world == 1 && g->rope_tab_pos == pos + 1u;
     if (arm) ds4_gpu_dsv41_heads_once_arm(g->rope_tab, ratio != 0);
 #endif
     const uint32_t attended = n_comp < DS4_N_INDEXER_TOP_K ? n_comp : DS4_N_INDEXER_TOP_K;
@@ -42405,12 +42427,28 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
     if (projected)
         return ds4_gpu_dsv41_rope_bf16(g->heads, DS4_N_HEAD_DIM, heads, 1, pos,
                                        ds4_layer_compress_ratio(il) != 0, true) != 0;
-    if (ds41_writer_enabled(g))
-        return ds41_attention_output(g, m, l, (int)il, g->block) &&
+    if (ds41_writer_active_layer(g, il, g->pos, 1)) {
+#ifdef __APPLE__
+        const ds41_intervention *v = g->intervention;
+        if (g->tp_world == 1 && v->writer_positive_only && v->directions &&
+            v->alpha != 0.0f && !ds41_writer_capture_here(g, il, g->pos, 1) &&
+            l->attn_output_b->type == DS4_TENSOR_Q8_0 &&
+            !getenv("DS4_METAL_DISABLE_V41_WRITER_FUSED")) {
+            return ds41_attention_low(g, m, l, (int)il, transformed) &&
+                ds4_gpu_matmul_q8_0_bf16in_tensor(g->block, m->map, m->size,
+                    l->attn_output_b->abs_offset, l->attn_output_b->dim[0],
+                    l->attn_output_b->dim[1], g->low, 1) &&
+                ds4_gpu_dsv41_writer_positive_expand4_tensor(g->after_attn, g->block,
+                    v->directions, g->residual, g->attn_split, il, DS4_N_EMBD, v->alpha);
+        }
+#endif
+        return ds41_attention_low(g, m, l, (int)il, transformed) &&
+            ds41_attention_b(g, m, l, g->block) &&
             ds41_sum_partial(g, g->block, il, DS4_TP_GATE_ATTN) &&
             ds41_writer_hook(g, g->block, il, g->pos, 1) &&
             ds41_bf16(g->block, DS4_N_EMBD) &&
             ds41_hc_expand(g->after_attn, g->block, g->residual, g->attn_split);
+    }
     if (g->tp_world != 2) return ds41_attention_expand(g, m, l, (int)il, transformed);
     ds4_gpu_tensor *out = g->block;
 #ifdef __APPLE__
@@ -43612,7 +43650,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
     g->scalar_decode = true;
     g->rope_tab_pos = 0;
 #ifdef __APPLE__
-    if (logits && g->rope_tab && g->tp_world == 1 && !g->streaming && !g->quality && !layer_resident &&
+    if (logits && g->rope_tab && g->tp_world == 1 && !g->quality && !layer_resident &&
         !(ds4_gpu_v41_off() & DS4_GPU_V41_ROPE_TABLE) && ds4_gpu_commands_active() &&
         ds4_gpu_dsv41_rope_coeff_table(g->rope_tab, g->pos))
         g->rope_tab_pos = g->pos + 1u;   /* the step's RoPE table, read by the decode reduce and the index query */

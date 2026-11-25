@@ -2789,6 +2789,24 @@ int ds4_gpu_directional_steering_positive_tensor(
         uint32_t                width,
         uint32_t                rows,
         float                   scale);
+int ds4_gpu_dsv41_writer_positive_expand4_tensor(
+        ds4_gpu_tensor       *out_hc,
+        const ds4_gpu_tensor *block_f32,
+        const ds4_gpu_tensor *directions,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *split,
+        uint32_t                layer,
+        uint32_t                width,
+        float                   scale);
+int ds4_gpu_matmul_q8_0_bf16in_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        ds4_gpu_tensor       *x,
+        uint64_t                n_tok);
 #endif
 
 int ds4_gpu_router_select_tensor(

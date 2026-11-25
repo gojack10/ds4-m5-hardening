@@ -109,6 +109,80 @@ kernel void kernel_dsv41_router_one(
     }
 }
 
+// Fast 1-simdgroup (32-thread) V4.1 router for n_expert == 384, top_k <= 32:
+// replaces the 512-thread 45-barrier bitonic sort with 12 register slots per lane
+// and top_k register-only simd_max / simd_min passes (zero threadgroup barriers).
+// Preserves exact softplus/sqrt math, lowest-index tie-breaking, and quotient rounding.
+kernel void kernel_dsv41_router_one_384(
+        constant ds4_metal_args_dsv41_router &args,
+        device const float *logits,
+        device const float *bias,
+        device float *probs,
+        device int32_t *selected,
+        device float *weights,
+        threadgroup float *shmem_f32 [[threadgroup(0)]],
+        uint2 tg [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    logits += tg.y * 384u;
+    probs += tg.y * 384u;
+    selected += tg.y * args.top_k;
+    weights += tg.y * args.top_k;
+
+    float pr[12];
+    float sc[12];
+    FOR_UNROLL (short k = 0; k < 12; ++k) {
+        const uint col = (uint)k * 32u + (uint)lane;
+        const float x = logits[col];
+        const float ex = exp(x);
+        const float em = min(ex, 0.03125f);
+        const float poly = em * (1.0f - em * (0.5f - em * (1.0f / 3.0f - 0.25f * em)));
+        const float sp = select(select(log(1.0f + ex), poly, ex < 0.03125f), x, x > 20.0f);
+        const float p = sqrt(sp);
+        probs[col] = p;
+        pr[k] = p;
+        sc[k] = args.has_bias ? p + bias[col] : p;
+    }
+
+    uint picked_mask = 0u;
+    int32_t sel_idx = 0;
+    float sel_prob = 0.0f;
+
+    for (uint pick = 0u; pick < args.top_k; ++pick) {
+        float best_s = -INFINITY;
+        short best_k = -1;
+        FOR_UNROLL (short k = 0; k < 12; ++k) {
+            if ((picked_mask & (1u << (uint)k)) == 0u) {
+                const float s = sc[k];
+                if (best_k < 0 || s > best_s) {
+                    best_s = s;
+                    best_k = k;
+                }
+            }
+        }
+        const float gmax = simd_max(best_s);
+        const uint cand_idx = (best_k >= 0 && best_s == gmax)
+            ? ((uint)best_k * 32u + (uint)lane) : 0xffffffffu;
+        const uint win_idx = simd_min(cand_idx);
+        const float win_prob = simd_broadcast(best_k >= 0 ? pr[best_k] : 0.0f, (ushort)(win_idx & 31u));
+        if ((uint)lane == (win_idx & 31u)) {
+            picked_mask |= (1u << (win_idx >> 5));
+        }
+        if ((uint)lane == pick) {
+            sel_idx = (int32_t)win_idx;
+            sel_prob = win_prob;
+        }
+    }
+
+    if ((uint)lane < args.top_k) {
+        selected[lane] = sel_idx;
+        const float w = sel_prob;
+        const float total = clamp(simd_sum(w), 6.103515625e-5f, INFINITY);
+        threadgroup volatile float *quotient = (threadgroup volatile float *)shmem_f32 + lane;
+        *quotient = w / total;
+        weights[lane] = *quotient * args.scale;
+    }
+}
+
 struct ds4_metal_args_dsv41_rope {
     uint width, heads, rows, start, inverse, stride;
     float frequencies[32];
@@ -878,4 +952,39 @@ kernel void kernel_dsv41_flash_attn_vec_reduce_heads(
     ds4_flash_attn_vec_reduce_row<true>(args, htmp, dst, rope_tab, tgpig, tiisg, sgitg,
                                         (short)FC_flash_attn_ext_vec_reduce_NWG,
                                         (short)FC_flash_attn_ext_vec_reduce_DV);
+}
+
+/* Single-pass packed FlashAttention + V4.1 bf16/inverse-RoPE heads writer:
+ * eliminates the 4.2 MB/layer tmp partial buffer write+read and second reduce dispatch. */
+kernel void kernel_dsv41_flash_attn_vec_packed32_reduce_heads(
+        constant ds4_metal_args_flash_attn_ext_vec & args [[buffer(0)]],
+        device const char * q                         [[buffer(1)]],
+        device const char * k                         [[buffer(2)]],
+        device const char * v                         [[buffer(3)]],
+        device const char * mask                      [[buffer(4)]],
+        device const char * sinks                     [[buffer(5)]],
+        device const char * pad                       [[buffer(6)]],
+        device       char * dst                       [[buffer(7)]],
+        device const float2 * rope_tab                [[buffer(8)]],
+        threadgroup char * shmem [[threadgroup(0)]],
+        uint head       [[threadgroup_position_in_grid]],
+        ushort tiisg    [[thread_index_in_simdgroup]],
+        ushort sgitg    [[simdgroup_index_in_threadgroup]]) {
+    if (!FC_flash_attn_ext_vec_has_mask ||
+        !FC_flash_attn_ext_vec_has_sinks ||
+         FC_flash_attn_ext_vec_has_bias ||
+         FC_flash_attn_ext_vec_has_scap ||
+         FC_flash_attn_ext_vec_nsg != 1 ||
+         FC_flash_attn_ext_vec_nwg != 32 ||
+         FC_flash_attn_ext_vec_ns10 != 512 ||
+         FC_flash_attn_ext_vec_ns20 != 512 ||
+         args.ne01 != 1 || args.ne02 != 64 || args.ne03 != 1 ||
+         args.ne_12_2 != 1 || args.ne_12_3 != 1 ||
+         args.ne31 != 1 || args.ne32 != 1 || args.ne33 != 1 ||
+         args.ne11 <= 0 || args.ne11 > 1024 || head >= (uint)args.ne02 ||
+         args.nb02 != 2048 || args.nb11 != 1024 || args.nb21 != 1024) {
+        return;
+    }
+    ds4_flash_attn_vec_packed8_reduce_f16_512<true>(
+        args, q, k, v, mask, sinks, pad, dst, shmem, head, tiisg, sgitg, rope_tab);
 }

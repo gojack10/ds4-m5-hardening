@@ -995,6 +995,45 @@ kernel void kernel_mul_mv_q8_0_f32_bf16io_hc_expand4_static(
         sa, src0, src1, dst, shmem, tgpig, tiisg, sgitg, nullptr, &ds4_hc_static_8192_5120, add, residual, post, comb);
 }
 
+/* Shared-expert down + routed add + HC expand4 at V4.1 shape (2304 -> 5120, nb=72 = 9*8).
+ * One physical simdgroup owns one full output row via ds4_q8_short_value<72, true>,
+ * removing the 75% idle SIMD waste on the 9th K-tile and both threadgroup barriers. */
+[[host_name("kernel_mul_mv_q8_0_f32_bf16io_hc_expand4_k72")]]
+kernel void kernel_mul_mv_q8_0_f32_bf16io_hc_expand4_k72(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        constant ds4_metal_args_mv_hc_expand4 & hc,
+        device const float * add,
+        device const float * residual,
+        device const float * post,
+        device const float * comb,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    (void)hc;
+    const uint d = tgpig.x * 4u + (uint)sgitg;
+    if (d >= 5120u) return;
+    float block_v = ds4_q8_short_value<72, true>(args, src0, src1, tgpig, tiisg, sgitg);
+    if (tiisg == 0) {
+        block_v = ds4_bf16_round(block_v + add[d]);
+        const float r0v = residual[d];
+        const float r1v = residual[d + 5120u];
+        const float r2v = residual[d + 10240u];
+        const float r3v = residual[d + 15360u];
+        device float * dst_f32 = (device float *) dst;
+        for (uint dst_hc = 0u; dst_hc < 4u; ++dst_hc) {
+            float acc = block_v * post[dst_hc];
+            acc += comb[dst_hc + 0u] * r0v;
+            acc += comb[dst_hc + 4u] * r1v;
+            acc += comb[dst_hc + 8u] * r2v;
+            acc += comb[dst_hc + 12u] * r3v;
+            dst_f32[d + dst_hc * 5120u] = ds4_bf16_round(acc);
+        }
+    }
+}
+
 // Two Q8_0 matrices over one activation row in one dispatch: the leading
 // threadgroups take the first matrix's row groups, the rest the second's.
 [[host_name("kernel_mul_mv_q8_0_f32_bf16_pair")]]
