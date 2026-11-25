@@ -81,6 +81,7 @@ static inline void ds4_profile_layer(uint32_t layer) { (void)layer; }
 #ifdef DS4_PROFILE_IMPLEMENTATION
 
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,7 +95,8 @@ static inline void ds4_profile_layer(uint32_t layer) { (void)layer; }
 enum { DS4_PROFILE_BATCH, DS4_PROFILE_READ, DS4_PROFILE_WAIT, DS4_PROFILE_LAYER,
        DS4_PROFILE_PICK, DS4_PROFILE_EVICT };
 enum { DS4_PROFILE_EVENT_CAP = 131072, DS4_PROFILE_LABEL = 32, DS4_PROFILE_PICK_IDS = 8,
-       DS4_PROFILE_PREFILL_CAP = 2048, DS4_PROFILE_EXPERT_CAP = 512 };
+       DS4_PROFILE_PREFILL_CAP = 2048, DS4_PROFILE_EXPERT_CAP = 512,
+       DS4_PROFILE_QUEUE_CAP = 8, DS4_PROFILE_INLINE_EVENTS = 2048 };
 
 typedef struct {
     uint8_t kind, keepalive;
@@ -123,12 +125,25 @@ typedef struct {
     uint64_t bytes, cap;
 } ds4_profile_file;
 
+typedef struct {
+    ds4_profile_event *events;
+    ds4_profile_event *inline_events;
+    ds4_profile_prefill *prefill;
+    uint32_t n, n_prefill;
+    uint64_t dropped;
+    int open, completion, pos;
+    uint64_t seg, seg_t0, now, prof_ns;
+    struct timespec ts;
+    char request[128];
+} ds4_profile_job;
+
 static struct {
     int state;                      /* 0 unknown, 1 on, -1 off */
+    int async_mode;                 /* 1 background writer active, 0 sync fallback */
     os_unfair_lock lock;
     os_unfair_lock segment_lock;    /* serializes segment boundaries */
     ds4_profile_event *events;      /* written by hooks under lock */
-    ds4_profile_event *flush;       /* written under segment_lock */
+    ds4_profile_event *flush;       /* sync fallback */
     ds4_profile_span *spans;
     ds4_profile_prefill *prefill, *prefill_flush;
     uint32_t count, prefill_count;
@@ -138,6 +153,13 @@ static struct {
     int open;                       /* 0 none, 1 prefill, 2 token */
     int completion, pos;
     uint64_t seg, seg_t0;
+    pthread_mutex_t queue_mu;
+    pthread_cond_t queue_cv;
+    pthread_cond_t drain_cv;
+    pthread_t writer_thread;
+    ds4_profile_job jobs[DS4_PROFILE_QUEUE_CAP];
+    uint32_t q_head, q_tail, q_count;
+    int writer_busy, writer_stop;
 } g_profile;
 
 uint64_t ds4_profile_now(void) {
@@ -191,6 +213,20 @@ static void ds4_profile_rotate(ds4_profile_file *f) {
     if (f->fp) setvbuf(f->fp, NULL, _IOFBF, 1u << 20);
 }
 
+static void ds4_profile_write_job(const ds4_profile_job *job, const gpu_counters_reading *clock, int have_clock);
+static void *ds4_profile_writer_main(void *arg);
+static void ds4_profile_drain_locked(void);
+static void ds4_profile_atexit_drain(void) {
+    if (g_profile.state <= 0 || !g_profile.async_mode) return;
+    pthread_mutex_lock(&g_profile.queue_mu);
+    ds4_profile_drain_locked();
+    g_profile.writer_stop = 1;
+    pthread_cond_signal(&g_profile.queue_cv);
+    pthread_mutex_unlock(&g_profile.queue_mu);
+    pthread_join(g_profile.writer_thread, NULL);
+    g_profile.async_mode = 0;
+}
+
 int ds4_profile_on(void) {
     if (g_profile.state) return g_profile.state > 0;
     static os_unfair_lock init = OS_UNFAIR_LOCK_INIT;
@@ -230,6 +266,27 @@ int ds4_profile_on(void) {
                 (unsigned long long)clock_ns);
             if (n > 0) g_profile.tokens.bytes += (uint64_t)n;
             fflush(g_profile.tokens.fp);
+            const char *sync_env = getenv("DS4_PROFILE_SYNC");
+            if (!(sync_env && *sync_env && strcmp(sync_env, "0") != 0)) {
+                /* Prime IOReport subscription once at startup so the first decode
+                 * token never waits behind libIOReport initialization. */
+                gpu_counters_reading prime = {0, 0, -1, 0};
+                (void)gpu_counters_read(&prime);
+                int inline_ok = 1;
+                for (uint32_t i = 0; i < DS4_PROFILE_QUEUE_CAP; i++) {
+                    g_profile.jobs[i].inline_events =
+                        malloc(sizeof(ds4_profile_event) * DS4_PROFILE_INLINE_EVENTS);
+                    if (!g_profile.jobs[i].inline_events) inline_ok = 0;
+                }
+                if (inline_ok &&
+                    pthread_mutex_init(&g_profile.queue_mu, NULL) == 0 &&
+                    pthread_cond_init(&g_profile.queue_cv, NULL) == 0 &&
+                    pthread_cond_init(&g_profile.drain_cv, NULL) == 0 &&
+                    pthread_create(&g_profile.writer_thread, NULL, ds4_profile_writer_main, NULL) == 0) {
+                    g_profile.async_mode = 1;
+                    atexit(ds4_profile_atexit_drain);
+                }
+            }
         }
         g_profile.state = ok ? 1 : -1;
     }
@@ -391,29 +448,12 @@ static double ds4_profile_us(uint64_t t, uint64_t origin) {
     return ((double)t - (double)origin) / 1000.0;
 }
 
-/* Close the open segment at `now` and write it. Events recorded outside a
- * segment (idle keepalives) are discarded. */
-static void ds4_profile_close(uint64_t now) {
-    /* Read at every boundary so each reading spans exactly one segment; the
-     * read is inside prof_us. */
-    gpu_counters_reading clock = {0, 0, -1, 0};
-    const int have_clock = gpu_counters_read(&clock);
-    os_unfair_lock_lock(&g_profile.lock);
-    const uint32_t n = g_profile.count;
-    const uint64_t dropped = g_profile.dropped;
-    const uint32_t n_prefill = g_profile.prefill_count;
-    if (g_profile.open) {
-        memcpy(g_profile.flush, g_profile.events, sizeof(ds4_profile_event) * n);
-        memcpy(g_profile.prefill_flush, g_profile.prefill, sizeof(ds4_profile_prefill) * n_prefill);
-    }
-    g_profile.count = 0;
-    g_profile.prefill_count = 0;
-    g_profile.dropped = 0;
-    os_unfair_lock_unlock(&g_profile.lock);
-    if (!g_profile.open || !g_profile.tokens.fp || !g_profile.detail.fp) return;
+static void ds4_profile_write_job(const ds4_profile_job *job, const gpu_counters_reading *clock, int have_clock) {
+    if (!job->open || !g_profile.tokens.fp || !g_profile.detail.fp) return;
 
-    const uint64_t t0 = g_profile.seg_t0, seg = g_profile.seg;
-    const ds4_profile_event *ev = g_profile.flush;
+    const uint64_t t0 = job->seg_t0, seg = job->seg, now = job->now;
+    const uint32_t n = job->n, n_prefill = job->n_prefill;
+    const ds4_profile_event *ev = job->events;
     ds4_profile_span *spans = g_profile.spans;
     uint32_t batches = 0, reads = 0, waits = 0, n_gpu = 0, n_read = 0, n_any = 0;
     uint64_t gpu_sum = 0, read_sum = 0, read_bytes = 0, wait_gpu = 0, wait_other = 0, queue = 0;
@@ -472,7 +512,7 @@ static void ds4_profile_close(uint64_t now) {
         if (w > 0) g_profile.detail.bytes += (uint64_t)w;
     }
     for (uint32_t i = 0; i < n_prefill; i++) {
-        const ds4_profile_prefill *p = &g_profile.prefill_flush[i];
+        const ds4_profile_prefill *p = &job->prefill[i];
         int w = fprintf(fp, "{\"seg\":%llu,\"k\":\"pfill\",\"layer\":%u,\"t\":%.1f,\"e\":[",
             (unsigned long long)seg, p->layer, ds4_profile_us(p->t, t0));
         for (uint32_t j = 0, first = 1; j < DS4_PROFILE_EXPERT_CAP; j++)
@@ -498,34 +538,162 @@ static void ds4_profile_close(uint64_t now) {
     const uint64_t read = ds4_profile_union(spans, n_read);
     const uint64_t wall = now - t0;
 
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
     char gpu_clock[96] = "\"gpu_mhz\":null,\"gpu_active\":null,\"gpu_w\":null";
     if (have_clock) {
-        if (clock.watts >= 0)
+        if (clock->watts >= 0)
             snprintf(gpu_clock, sizeof(gpu_clock), "\"gpu_mhz\":%.0f,\"gpu_active\":%.3f,\"gpu_w\":%.2f",
-                     clock.mhz, clock.active, clock.watts);
+                     clock->mhz, clock->active, clock->watts);
         else
             snprintf(gpu_clock, sizeof(gpu_clock), "\"gpu_mhz\":%.0f,\"gpu_active\":%.3f,\"gpu_w\":null",
-                     clock.mhz, clock.active);
+                     clock->mhz, clock->active);
     }
-    const uint64_t prof = ds4_profile_now() - now;
+    const uint64_t prof = job->prof_ns ? job->prof_ns : (ds4_profile_now() - now);
     const int w = fprintf(g_profile.tokens.fp,
         "{\"seg\":%llu,\"k\":\"%s\",\"req\":\"%s\",\"completion\":%d,\"pos\":%d,\"ts\":%lld.%03ld,"
         "\"wall_ms\":%.3f,\"gpu_ms\":%.3f,\"read_ms\":%.3f,\"busy_ms\":%.3f,\"idle_ms\":%.3f,"
         "\"gpu_sum_ms\":%.3f,\"read_sum_ms\":%.3f,\"read_mb\":%.2f,\"gpu_wait_ms\":%.3f,"
         "\"engram_wait_ms\":%.3f,\"queue_ms\":%.3f,\"batches\":%u,\"reads\":%u,\"waits\":%u,"
         "\"events\":%u,\"dropped\":%llu,%s,\"prof_us\":%.1f}\n",
-        (unsigned long long)seg, g_profile.open == 2 ? "token" : "prefill", g_profile.request,
-        g_profile.completion, g_profile.pos, (long long)ts.tv_sec, ts.tv_nsec / 1000000,
+        (unsigned long long)seg, job->open == 2 ? "token" : "prefill", job->request,
+        job->completion, job->pos, (long long)job->ts.tv_sec, job->ts.tv_nsec / 1000000,
         wall / 1e6, gpu / 1e6, read / 1e6, busy / 1e6, wall > busy ? (wall - busy) / 1e6 : 0.0,
         gpu_sum / 1e6, read_sum / 1e6, read_bytes / 1048576.0, wait_gpu / 1e6,
         wait_other / 1e6, queue / 1e6, batches, reads, waits, n,
-        (unsigned long long)dropped, gpu_clock, prof / 1e3);
+        (unsigned long long)job->dropped, gpu_clock, prof / 1e3);
     if (w > 0) g_profile.tokens.bytes += (uint64_t)w;
     fflush(g_profile.tokens.fp);
     ds4_profile_rotate(&g_profile.tokens);
     ds4_profile_rotate(&g_profile.detail);
+}
+
+static void *ds4_profile_writer_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_profile.queue_mu);
+        while (g_profile.q_count == 0 && !g_profile.writer_stop) {
+            pthread_cond_wait(&g_profile.queue_cv, &g_profile.queue_mu);
+        }
+        if (g_profile.q_count == 0 && g_profile.writer_stop) {
+            pthread_mutex_unlock(&g_profile.queue_mu);
+            break;
+        }
+        const uint32_t idx = g_profile.q_head;
+        ds4_profile_job job = g_profile.jobs[idx];
+        g_profile.writer_busy = 1;
+        pthread_mutex_unlock(&g_profile.queue_mu);
+
+        gpu_counters_reading clock = {0, 0, -1, 0};
+        const int have_clock = gpu_counters_read(&clock);
+        ds4_profile_write_job(&job, &clock, have_clock);
+        if (job.events && job.events != job.inline_events) free(job.events);
+        if (job.prefill) free(job.prefill);
+
+        pthread_mutex_lock(&g_profile.queue_mu);
+        g_profile.jobs[idx].events = NULL;
+        g_profile.jobs[idx].prefill = NULL;
+        g_profile.q_head = (g_profile.q_head + 1u) % DS4_PROFILE_QUEUE_CAP;
+        g_profile.q_count--;
+        g_profile.writer_busy = 0;
+        pthread_cond_broadcast(&g_profile.drain_cv);
+        pthread_mutex_unlock(&g_profile.queue_mu);
+    }
+    return NULL;
+}
+
+static void ds4_profile_drain_locked(void) {
+    while (g_profile.q_count > 0 || g_profile.writer_busy) {
+        pthread_cond_wait(&g_profile.drain_cv, &g_profile.queue_mu);
+    }
+}
+
+/* Close the open segment at `now` and write it. Events recorded outside a
+ * segment (idle keepalives) are discarded. */
+static void ds4_profile_close(uint64_t now, int wait_drain) {
+    if (g_profile.async_mode) {
+        pthread_mutex_lock(&g_profile.queue_mu);
+        while (g_profile.q_count == DS4_PROFILE_QUEUE_CAP) {
+            pthread_cond_wait(&g_profile.drain_cv, &g_profile.queue_mu);
+        }
+        const uint32_t idx = g_profile.q_tail;
+        ds4_profile_job *job = &g_profile.jobs[idx];
+        os_unfair_lock_lock(&g_profile.lock);
+        const uint32_t n = g_profile.count;
+        const uint64_t dropped = g_profile.dropped;
+        const uint32_t n_prefill = g_profile.prefill_count;
+        ds4_profile_event *ev_dst = NULL;
+        ds4_profile_prefill *pf_dst = NULL;
+        if (g_profile.open && n) {
+            ev_dst = (n <= DS4_PROFILE_INLINE_EVENTS)
+                ? job->inline_events
+                : malloc(sizeof(ds4_profile_event) * n);
+            if (ev_dst) memcpy(ev_dst, g_profile.events, sizeof(ds4_profile_event) * n);
+        }
+        if (g_profile.open && n_prefill) {
+            pf_dst = malloc(sizeof(ds4_profile_prefill) * n_prefill);
+            if (pf_dst) memcpy(pf_dst, g_profile.prefill, sizeof(ds4_profile_prefill) * n_prefill);
+        }
+        g_profile.count = 0;
+        g_profile.prefill_count = 0;
+        g_profile.dropped = 0;
+        os_unfair_lock_unlock(&g_profile.lock);
+
+        job->events = ev_dst;
+        job->prefill = pf_dst;
+        job->n = ev_dst ? n : 0;
+        job->n_prefill = pf_dst ? n_prefill : 0;
+        job->dropped = dropped + ((g_profile.open && n && !ev_dst) ? n : 0);
+        job->open = g_profile.open;
+        job->completion = g_profile.completion;
+        job->pos = g_profile.pos;
+        job->seg = g_profile.seg;
+        job->seg_t0 = g_profile.seg_t0;
+        job->now = now;
+        clock_gettime(CLOCK_REALTIME, &job->ts);
+        memcpy(job->request, g_profile.request, sizeof(job->request));
+        const uint64_t done_ns = ds4_profile_now();
+        job->prof_ns = done_ns > now ? (done_ns - now) : 1u;
+
+        g_profile.q_tail = (g_profile.q_tail + 1u) % DS4_PROFILE_QUEUE_CAP;
+        g_profile.q_count++;
+        pthread_cond_signal(&g_profile.queue_cv);
+        if (wait_drain) ds4_profile_drain_locked();
+        pthread_mutex_unlock(&g_profile.queue_mu);
+        return;
+    }
+
+    /* Read at every boundary so each reading spans exactly one segment; the
+     * read is inside prof_us. */
+    gpu_counters_reading clock = {0, 0, -1, 0};
+    const int have_clock = gpu_counters_read(&clock);
+    os_unfair_lock_lock(&g_profile.lock);
+    const uint32_t n = g_profile.count;
+    const uint64_t dropped = g_profile.dropped;
+    const uint32_t n_prefill = g_profile.prefill_count;
+    if (g_profile.open) {
+        memcpy(g_profile.flush, g_profile.events, sizeof(ds4_profile_event) * n);
+        memcpy(g_profile.prefill_flush, g_profile.prefill, sizeof(ds4_profile_prefill) * n_prefill);
+    }
+    g_profile.count = 0;
+    g_profile.prefill_count = 0;
+    g_profile.dropped = 0;
+    os_unfair_lock_unlock(&g_profile.lock);
+    if (!g_profile.open || !g_profile.tokens.fp || !g_profile.detail.fp) return;
+
+    ds4_profile_job job = {0};
+    job.events = g_profile.flush;
+    job.prefill = g_profile.prefill_flush;
+    job.n = n;
+    job.n_prefill = n_prefill;
+    job.dropped = dropped;
+    job.open = g_profile.open;
+    job.completion = g_profile.completion;
+    job.pos = g_profile.pos;
+    job.seg = g_profile.seg;
+    job.seg_t0 = g_profile.seg_t0;
+    job.now = now;
+    clock_gettime(CLOCK_REALTIME, &job.ts);
+    memcpy(job.request, g_profile.request, sizeof(job.request));
+    ds4_profile_write_job(&job, &clock, have_clock);
 }
 
 /* One generation at a time is assumed: a second concurrent request would
@@ -533,7 +701,7 @@ static void ds4_profile_close(uint64_t now) {
 static void ds4_profile_begin(int open, int completion, int pos, const char *request_id) {
     const uint64_t now = ds4_profile_now();
     os_unfair_lock_lock(&g_profile.segment_lock);
-    ds4_profile_close(now);
+    ds4_profile_close(now, open == 0);
     if (request_id) ds4_profile_text(g_profile.request, sizeof(g_profile.request), request_id);
     g_profile.open = open;
     g_profile.completion = completion;

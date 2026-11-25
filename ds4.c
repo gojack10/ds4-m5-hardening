@@ -35,8 +35,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #if defined(__APPLE__)
+#include <Accelerate/Accelerate.h>
 #include <dispatch/dispatch.h>
 #include <sys/sysctl.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #endif
 #include <stdarg.h>
 #include <time.h>
@@ -43660,13 +43664,19 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
         if (ok && drain && !layer_resident && il + 1u < DS4_N_LAYER)
             ok = ds4_gpu_begin_commands() != 0;
         const uint32_t flush_layers = ds41_decode_flush_layers();
-        /* the first flush follows layer 0, so the GPU starts a token early */
+        /* the first flush follows layer 0, so the GPU starts a token early;
+         * streamed single-host decode already flushes twice per layer around
+         * expert run-ahead, so skip the redundant post-layer stub CB unless
+         * DS4_METAL_V41_DECODE_FLUSH_LAYERS is explicitly configured. */
+        const bool skip_stream_flush = g->streaming && g->tp_world == 1 &&
+            !getenv("DS4_METAL_V41_DECODE_FLUSH_LAYERS");
 #ifdef __APPLE__
         const bool tp_inline_gates = g->tp_world == 2 && ds4_gpu_tp_decode_inline_gates();
 #else
         const bool tp_inline_gates = false;
 #endif
-        if (ok && queue_layers && !drain && (g->tp_world != 2 || tp_inline_gates) && flush_layers &&
+        if (ok && queue_layers && !drain && !skip_stream_flush &&
+            (g->tp_world != 2 || tp_inline_gates) && flush_layers &&
             (il == 0 || (il + 1u) % flush_layers == 0))
             ok = ds4_gpu_flush_commands() != 0;
     }
@@ -46982,23 +46992,149 @@ static bool sample_fast_top_p(
     uint32_t n = 0;
     float sum = 0.0f;
     float heap_sum = 0.0f;
+    float heap_min_logit = DS4_NEG_INF;
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    static int fast_sample_disabled = -1;
+    if (fast_sample_disabled < 0) {
+        fast_sample_disabled = getenv("DS4_CPU_DISABLE_FAST_SAMPLE") != NULL ? 1 : 0;
+    }
+    if (!fast_sample_disabled) {
+        enum { SAMPLE_EXP_CHUNK = 1024 };
+        float scaled[SAMPLE_EXP_CHUNK];
+        float probs[SAMPLE_EXP_CHUNK];
+        uint32_t ids[SAMPLE_EXP_CHUNK];
+        const float inv_temp = 1.0f / temperature;
+        const bool exact_div = (temperature != 1.0f);
+        /* For s <= -30.0f, expf(s) <= 9.36e-14; even summed across 200K vocab,
+         * contribution is < 1.9e-8 (< 0.16 ULP of sum >= 1.0f). */
+        const float tail_logit = max_logit - 30.0f * temperature;
+        const uint32x4_t exp_mask = vdupq_n_u32(0x7f800000u);
+        const float32x4_t v_tail = vdupq_n_f32(tail_logit);
+        const float32x4_t v_max = vdupq_n_f32(max_logit);
+        const float32x4_t v_inv_t = vdupq_n_f32(inv_temp);
+        const float32x4_t v_temp = vdupq_n_f32(temperature);
+
+        uint32_t i = 0;
+        while (i < n_vocab) {
+            /* Fast NEON skip: when heap is full, skip 16-float blocks that are
+             * all finite, <= tail_logit, and strictly below heap_min_logit. */
+            if (n == cap) {
+                const float skip_thresh = heap_min_logit < tail_logit ? heap_min_logit : tail_logit;
+                const float32x4_t v_skip = vdupq_n_f32(skip_thresh);
+                while (i + 16u <= n_vocab) {
+                    const float32x4_t a0 = vld1q_f32(logits + i);
+                    const float32x4_t a1 = vld1q_f32(logits + i + 4);
+                    const float32x4_t a2 = vld1q_f32(logits + i + 8);
+                    const float32x4_t a3 = vld1q_f32(logits + i + 12);
+                    const float32x4_t mx01 = vmaxq_f32(a0, a1);
+                    const float32x4_t mx23 = vmaxq_f32(a2, a3);
+                    const float32x4_t mx = vmaxq_f32(mx01, mx23);
+                    const uint32x4_t f0 = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(a0), exp_mask), exp_mask);
+                    const uint32x4_t f1 = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(a1), exp_mask), exp_mask);
+                    const uint32x4_t f2 = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(a2), exp_mask), exp_mask);
+                    const uint32x4_t f3 = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(a3), exp_mask), exp_mask);
+                    const uint32x4_t all_fin = vandq_u32(vandq_u32(f0, f1), vandq_u32(f2, f3));
+                    const uint32x4_t all_le = vcleq_f32(mx, v_skip);
+                    if (vminvq_u32(vandq_u32(all_fin, all_le)) != 0u) {
+                        i += 16u;
+                        continue;
+                    }
+                    break;
+                }
+                if (i >= n_vocab) break;
+            }
+            int cnt = 0;
+            const uint32_t end = (n_vocab - i) < SAMPLE_EXP_CHUNK ? n_vocab : (i + SAMPLE_EXP_CHUNK);
+            while (i + 4u <= end) {
+                const float32x4_t a = vld1q_f32(logits + i);
+                const uint32x4_t fin = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(a), exp_mask), exp_mask);
+                if (vminvq_u32(fin) != 0u) {
+                    if (n == cap) {
+                        const float32x4_t v_hmin = vdupq_n_f32(heap_min_logit);
+                        const uint32x4_t need_tail = vcgtq_f32(a, v_tail);
+                        const uint32x4_t need_heap = vcgeq_f32(a, v_hmin);
+                        if (vmaxvq_u32(vorrq_u32(need_tail, need_heap)) == 0u) {
+                            i += 4u;
+                            continue;
+                        }
+                    }
+                    const float32x4_t diff = vsubq_f32(a, v_max);
+                    const float32x4_t sc = exact_div ? vdivq_f32(diff, v_temp) : vmulq_f32(diff, v_inv_t);
+                    vst1q_f32(scaled + cnt, sc);
+                    ids[cnt + 0] = i + 0;
+                    ids[cnt + 1] = i + 1;
+                    ids[cnt + 2] = i + 2;
+                    ids[cnt + 3] = i + 3;
+                    cnt += 4;
+                    i += 4u;
+                    continue;
+                }
+                for (uint32_t k = 0; k < 4u; k++, i++) {
+                    const float v = logits[i];
+                    if (!isfinite(v)) continue;
+                    scaled[cnt] = exact_div ? ((v - max_logit) / temperature) : (v - max_logit);
+                    ids[cnt] = i;
+                    cnt++;
+                }
+            }
+            for (; i < end; i++) {
+                const float v = logits[i];
+                if (!isfinite(v)) continue;
+                scaled[cnt] = exact_div ? ((v - max_logit) / temperature) : (v - max_logit);
+                ids[cnt] = i;
+                cnt++;
+            }
+            if (cnt > 0) {
+                vvexpf(probs, scaled, &cnt);
+                for (int j = 0; j < cnt; j++) {
+                    const float p = probs[j];
+                    const uint32_t id = ids[j];
+                    const float v = logits[id];
+                    sum += p;
+                    if (n < cap) {
+                        sample_candidate cand = {.id = (int)id, .logit = v, .prob = p};
+                        heap[n] = cand;
+                        heap_sum += p;
+                        sample_heap_sift_up(heap, n);
+                        n++;
+                        if (n == cap) heap_min_logit = heap[0].logit;
+                    } else if (v >= heap_min_logit) {
+                        sample_candidate cand = {.id = (int)id, .logit = v, .prob = p};
+                        if (sample_candidate_gt(cand, heap[0])) {
+                            heap_sum -= heap[0].prob;
+                            heap[0] = cand;
+                            heap_sum += p;
+                            sample_heap_sift_down(heap, n, 0);
+                            heap_min_logit = heap[0].logit;
+                        }
+                    }
+                }
+            }
+        }
+    } else
+#endif
     for (uint32_t i = 0; i < n_vocab; i++) {
         const float v = logits[i];
         if (!isfinite(v)) continue;
         const float p = expf((v - max_logit) / temperature);
         sum += p;
-        sample_candidate cand = {.id = (int)i, .logit = v, .prob = p};
         if (n < cap) {
+            sample_candidate cand = {.id = (int)i, .logit = v, .prob = p};
             heap[n] = cand;
             heap_sum += p;
             sample_heap_sift_up(heap, n);
             n++;
-        } else if (sample_candidate_gt(cand, heap[0])) {
-            heap_sum -= heap[0].prob;
-            heap[0] = cand;
-            heap_sum += p;
-            sample_heap_sift_down(heap, n, 0);
+            if (n == cap) heap_min_logit = heap[0].logit;
+        } else if (v >= heap_min_logit) {
+            sample_candidate cand = {.id = (int)i, .logit = v, .prob = p};
+            if (sample_candidate_gt(cand, heap[0])) {
+                heap_sum -= heap[0].prob;
+                heap[0] = cand;
+                heap_sum += p;
+                sample_heap_sift_down(heap, n, 0);
+                heap_min_logit = heap[0].logit;
+            }
         }
     }
     if (sum <= 0.0f || !isfinite(sum)) {
@@ -47060,6 +47196,74 @@ static int sample_full_vocab(
     float max_logit = DS4_NEG_INF;
     int best = 0;
     uint32_t finite = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    {
+        const uint32x4_t exp_mask = vdupq_n_u32(0x7f800000u);
+        const float32x4_t neg_inf = vdupq_n_f32(DS4_NEG_INF);
+        float32x4_t m0 = neg_inf, m1 = neg_inf, m2 = neg_inf, m3 = neg_inf;
+        uint32_t i = 0;
+        uint32_t nonfin = 0;
+        for (; i + 16u <= n_vocab; i += 16u) {
+            const float32x4_t a0 = vld1q_f32(logits + i);
+            const float32x4_t a1 = vld1q_f32(logits + i + 4);
+            const float32x4_t a2 = vld1q_f32(logits + i + 8);
+            const float32x4_t a3 = vld1q_f32(logits + i + 12);
+            const uint32x4_t f0 = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(a0), exp_mask), exp_mask);
+            const uint32x4_t f1 = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(a1), exp_mask), exp_mask);
+            const uint32x4_t f2 = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(a2), exp_mask), exp_mask);
+            const uint32x4_t f3 = vcltq_u32(vandq_u32(vreinterpretq_u32_f32(a3), exp_mask), exp_mask);
+            const uint32x4_t all_fin = vandq_u32(vandq_u32(f0, f1), vandq_u32(f2, f3));
+            if (vminvq_u32(all_fin) != 0u) {
+                m0 = vmaxq_f32(m0, a0);
+                m1 = vmaxq_f32(m1, a1);
+                m2 = vmaxq_f32(m2, a2);
+                m3 = vmaxq_f32(m3, a3);
+                finite += 16u;
+            } else {
+                nonfin = 1u;
+                for (uint32_t k = 0; k < 16u; k++) {
+                    const float v = logits[i + k];
+                    uint32_t bits;
+                    memcpy(&bits, &v, sizeof(bits));
+                    if ((bits & 0x7f800000u) == 0x7f800000u) continue;
+                    finite++;
+                    if (v > max_logit) { max_logit = v; best = (int)(i + k); }
+                }
+            }
+        }
+        const float vec_max = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+        if (vec_max > max_logit) max_logit = vec_max;
+        for (; i < n_vocab; i++) {
+            const float v = logits[i];
+            uint32_t bits;
+            memcpy(&bits, &v, sizeof(bits));
+            if ((bits & 0x7f800000u) == 0x7f800000u) continue;
+            finite++;
+            if (v > max_logit) max_logit = v;
+        }
+        (void)nonfin;
+        if (finite > 0) {
+            const float32x4_t v_target = vdupq_n_f32(max_logit);
+            uint32_t j = 0;
+            for (; j + 16u <= n_vocab; j += 16u) {
+                const uint32x4_t eq = vorrq_u32(
+                    vorrq_u32(vceqq_f32(vld1q_f32(logits + j), v_target),
+                              vceqq_f32(vld1q_f32(logits + j + 4), v_target)),
+                    vorrq_u32(vceqq_f32(vld1q_f32(logits + j + 8), v_target),
+                              vceqq_f32(vld1q_f32(logits + j + 12), v_target)));
+                if (vmaxvq_u32(eq) != 0u) {
+                    for (uint32_t k = 0; k < 16u; k++) {
+                        if (logits[j + k] == max_logit) { best = (int)(j + k); goto found_best; }
+                    }
+                }
+            }
+            for (; j < n_vocab; j++) {
+                if (logits[j] == max_logit) { best = (int)j; break; }
+            }
+found_best: ;
+        }
+    }
+#else
     for (uint32_t i = 0; i < n_vocab; i++) {
         const float v = logits[i];
         if (!isfinite(v)) continue;
@@ -47069,6 +47273,7 @@ static int sample_full_vocab(
             best = (int)i;
         }
     }
+#endif
     if (finite == 0) return -1;
 
     int fast_token = best;
@@ -47098,6 +47303,8 @@ static int sample_full_vocab(
          * still take the ordinary expf comparison. */
         float reject_scaled = DS4_NEG_INF;
         bool have_reject_scaled = false;
+        float reject_logit = DS4_NEG_INF;
+        bool have_reject_logit = false;
         if (min_rel > 0.0f && isfinite(min_rel)) {
             float cutoff = logf(min_rel);
             for (int i = 0; i < 8 && isfinite(cutoff); i++) {
@@ -47108,6 +47315,106 @@ static int sample_full_vocab(
                     break;
                 }
             }
+            if (have_reject_scaled) {
+                float rl = max_logit + reject_scaled * temperature;
+                for (int i = 0; i < 8 && isfinite(rl); i++) {
+                    if ((rl - max_logit) / temperature <= reject_scaled) {
+                        reject_logit = rl;
+                        have_reject_logit = true;
+                        break;
+                    }
+                    rl = nextafterf(rl, -FLT_MAX);
+                }
+            }
+        }
+
+        if (have_reject_logit) {
+            enum { SAMPLE_SURV_CAP = 512 };
+            int surv_ids[SAMPLE_SURV_CAP];
+            float surv_probs[SAMPLE_SURV_CAP];
+            uint32_t n_surv = 0;
+            bool overflowed = false;
+            uint32_t i = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+            const float32x4_t v_rej = vdupq_n_f32(reject_logit);
+            for (; i + 16u <= n_vocab; i += 16u) {
+                const uint32x4_t gt = vorrq_u32(
+                    vorrq_u32(vcgtq_f32(vld1q_f32(logits + i), v_rej),
+                              vcgtq_f32(vld1q_f32(logits + i + 4), v_rej)),
+                    vorrq_u32(vcgtq_f32(vld1q_f32(logits + i + 8), v_rej),
+                              vcgtq_f32(vld1q_f32(logits + i + 12), v_rej)));
+                if (vmaxvq_u32(gt) == 0u) continue;
+                for (uint32_t k = 0; k < 16u; k++) {
+                    const uint32_t idx = i + k;
+                    const float v = logits[idx];
+                    if (!(v > reject_logit)) continue;
+                    uint32_t bits;
+                    memcpy(&bits, &v, sizeof(bits));
+                    if ((bits & 0x7f800000u) == 0x7f800000u) continue;
+                    const float scaled = (v - max_logit) / temperature;
+                    if (scaled <= reject_scaled) continue;
+                    const float p = expf(scaled);
+                    if (p < min_rel) continue;
+                    sum += p;
+                    if (!overflowed) {
+                        if (n_surv < SAMPLE_SURV_CAP) {
+                            surv_ids[n_surv] = (int)idx;
+                            surv_probs[n_surv] = p;
+                            n_surv++;
+                        } else {
+                            for (uint32_t m = 0; m < n_vocab; m++) prob_scratch[m] = -1.0f;
+                            for (uint32_t m = 0; m < n_surv; m++) prob_scratch[surv_ids[m]] = surv_probs[m];
+                            prob_scratch[idx] = p;
+                            overflowed = true;
+                        }
+                    } else {
+                        prob_scratch[idx] = p;
+                    }
+                }
+            }
+#endif
+            for (; i < n_vocab; i++) {
+                const float v = logits[i];
+                if (!(v > reject_logit)) continue;
+                uint32_t bits;
+                memcpy(&bits, &v, sizeof(bits));
+                if ((bits & 0x7f800000u) == 0x7f800000u) continue;
+                const float scaled = (v - max_logit) / temperature;
+                if (scaled <= reject_scaled) continue;
+                const float p = expf(scaled);
+                if (p < min_rel) continue;
+                sum += p;
+                if (!overflowed) {
+                    if (n_surv < SAMPLE_SURV_CAP) {
+                        surv_ids[n_surv] = (int)i;
+                        surv_probs[n_surv] = p;
+                        n_surv++;
+                    } else {
+                        for (uint32_t k = 0; k < n_vocab; k++) prob_scratch[k] = -1.0f;
+                        for (uint32_t k = 0; k < n_surv; k++) prob_scratch[surv_ids[k]] = surv_probs[k];
+                        prob_scratch[i] = p;
+                        overflowed = true;
+                    }
+                } else {
+                    prob_scratch[i] = p;
+                }
+            }
+            if (sum <= 0.0f || !isfinite(sum)) return best;
+            float r = sample_rng_f32(rng) * sum;
+            if (!overflowed) {
+                for (uint32_t k = 0; k < n_surv; k++) {
+                    r -= surv_probs[k];
+                    if (r <= 0.0f) return surv_ids[k];
+                }
+                return best;
+            }
+            for (uint32_t i = 0; i < n_vocab; i++) {
+                const float p = prob_scratch[i];
+                if (p < 0.0f) continue;
+                r -= p;
+                if (r <= 0.0f) return (int)i;
+            }
+            return best;
         }
 
         for (uint32_t i = 0; i < n_vocab; i++) {

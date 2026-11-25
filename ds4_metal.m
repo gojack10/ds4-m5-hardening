@@ -1171,6 +1171,7 @@ static ds4_gpu_stream_expert_cache_entry
 static ds4_gpu_stream_expert_cache_entry
     g_stream_full_expert_addr_entry[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
 static uint32_t g_stream_expert_cache_layer_count[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
+static uint64_t g_stream_expert_cache_valid_mask[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER][DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT / 64u];
 static uint64_t g_stream_expert_cache_layer_hits[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
 static uint64_t g_stream_expert_cache_layer_misses[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
 static uint64_t g_stream_expert_cache_layer_evictions[DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER];
@@ -16017,6 +16018,7 @@ static void ds4_gpu_stream_expert_cache_clear_entry_internal(
     e->slab_slot = 0;
     e->valid = 0;
     e->slab_backed = 0;
+    g_stream_expert_cache_valid_mask[layer][expert >> 6] &= ~(UINT64_C(1) << (expert & 63u));
 
     if (g_stream_expert_cache_layer_count[layer] > 0) {
         g_stream_expert_cache_layer_count[layer]--;
@@ -16059,6 +16061,8 @@ static void ds4_gpu_stream_expert_cache_clear_all(int reset_stats) {
         }
         ds4_gpu_stream_full_expert_addr_clear_layer(layer);
         g_stream_expert_cache_layer_count[layer] = 0;
+        memset(g_stream_expert_cache_valid_mask[layer], 0,
+               sizeof(g_stream_expert_cache_valid_mask[layer]));
         id<MTLBuffer> buffers[3] = {
             g_stream_expert_cache_gate_addr_buffers[layer],
             g_stream_expert_cache_up_addr_buffers[layer],
@@ -16417,36 +16421,64 @@ retry:
          layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER;
          layer++) {
         if (g_stream_expert_cache_layer_count[layer] == 0) continue;
-        for (uint32_t expert = 0;
-             expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
-             expert++) {
-            scan_entries++;
-            ds4_gpu_stream_expert_cache_entry *e =
-                &g_stream_expert_cache[layer][expert];
-            if (!ds4_gpu_stream_expert_cache_entry_reusable(e,
-                                                            gate_expert_bytes,
-                                                            down_expert_bytes)) {
-                continue;
+        const uint64_t *masks = g_stream_expert_cache_valid_mask[layer];
+        const uint32_t *hot_row = g_stream_expert_cache_route_hotness[layer];
+        const int protect_this_layer = (layer == protect_layer && protect_ids && n_protect);
+        for (uint32_t word = 0; word < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT / 64u; word++) {
+            uint64_t bits = masks[word];
+            while (bits) {
+                const uint32_t bit = (uint32_t)__builtin_ctzll(bits);
+                bits &= bits - 1ull;
+                const uint32_t expert = (word << 6) + bit;
+                scan_entries++;
+                const uint32_t hotness = hot_row[expert];
+                if (hotness > lowest_hotness) continue;
+                ds4_gpu_stream_expert_cache_entry *e =
+                    &g_stream_expert_cache[layer][expert];
+                if (!ds4_gpu_stream_expert_cache_entry_reusable(e,
+                                                                gate_expert_bytes,
+                                                                down_expert_bytes)) {
+                    continue;
+                }
+                if (ds4_gpu_stream_expert_cache_entry_inflight(e)) {
+                    skipped_inflight = 1;
+                    continue;
+                }
+                if (protect_this_layer &&
+                    ds4_gpu_stream_expert_cache_entry_protected(layer,
+                                                                expert,
+                                                                protect_layer,
+                                                                protect_ids,
+                                                                n_protect)) {
+                    continue;
+                }
+                if (hotness < lowest_hotness ||
+                    (hotness == lowest_hotness && e->last_used < oldest)) {
+                    lowest_hotness = hotness;
+                    oldest = e->last_used;
+                    victim_layer = layer;
+                    victim_expert = expert;
+                }
             }
-            if (ds4_gpu_stream_expert_cache_entry_inflight(e)) {
-                skipped_inflight = 1;
-                continue;
-            }
-            if (ds4_gpu_stream_expert_cache_entry_protected(layer,
-                                                            expert,
-                                                            protect_layer,
-                                                            protect_ids,
-                                                            n_protect)) {
-                continue;
-            }
-            const uint32_t hotness =
-                g_stream_expert_cache_route_hotness[layer][expert];
-            if (hotness < lowest_hotness ||
-                (hotness == lowest_hotness && e->last_used < oldest)) {
-                lowest_hotness = hotness;
-                oldest = e->last_used;
-                victim_layer = layer;
-                victim_expert = expert;
+        }
+    }
+    if (victim_layer == UINT32_MAX && !skipped_inflight) {
+        /* If hotness pruning skipped an inflight entry, check whether waiting clears a victim. */
+        for (uint32_t layer = 0; layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER && !skipped_inflight; layer++) {
+            if (g_stream_expert_cache_layer_count[layer] == 0) continue;
+            for (uint32_t word = 0; word < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT / 64u && !skipped_inflight; word++) {
+                uint64_t bits = g_stream_expert_cache_valid_mask[layer][word];
+                while (bits) {
+                    const uint32_t bit = (uint32_t)__builtin_ctzll(bits);
+                    bits &= bits - 1ull;
+                    const ds4_gpu_stream_expert_cache_entry *e =
+                        &g_stream_expert_cache[layer][(word << 6) + bit];
+                    if (ds4_gpu_stream_expert_cache_entry_reusable(e, gate_expert_bytes, down_expert_bytes) &&
+                        ds4_gpu_stream_expert_cache_entry_inflight(e)) {
+                        skipped_inflight = 1;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -16648,60 +16680,84 @@ retry:
         victim_last_used[i] = UINT64_MAX;
     }
 
+    uint32_t worst = 0;
+    uint32_t worst_hotness = UINT32_MAX;
     for (uint32_t layer = 0;
          layer < DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER;
          layer++) {
         if (g_stream_expert_cache_layer_count[layer] == 0) continue;
-        for (uint32_t expert = 0;
-             expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
-             expert++) {
-            scan_entries++;
-            ds4_gpu_stream_expert_cache_entry *e =
-                &g_stream_expert_cache[layer][expert];
-            if (!ds4_gpu_stream_expert_cache_entry_reusable(e,
-                                                            gate_expert_bytes,
-                                                            down_expert_bytes)) {
-                continue;
-            }
-            if (ds4_gpu_stream_expert_cache_entry_inflight(e)) {
-                skipped_inflight = 1;
-                continue;
-            }
-            if (ds4_gpu_stream_expert_cache_entry_protected(layer,
-                                                            expert,
-                                                            protect_layer,
-                                                            protect_ids,
-                                                            n_protect)) {
-                continue;
-            }
-
-            const uint32_t hotness =
-                g_stream_expert_cache_route_hotness[layer][expert];
-            const uint64_t last_used = e->last_used;
-            if (victim_count < n_needed) {
-                victim_layers[victim_count] = layer;
-                victim_experts[victim_count] = expert;
-                victim_hotness[victim_count] = hotness;
-                victim_last_used[victim_count] = last_used;
-                victim_count++;
-                continue;
-            }
-
-            uint32_t worst = 0;
-            for (uint32_t i = 1; i < victim_count; i++) {
-                if (victim_hotness[i] > victim_hotness[worst] ||
-                    (victim_hotness[i] == victim_hotness[worst] &&
-                     victim_last_used[i] > victim_last_used[worst])) {
-                    worst = i;
+        const uint64_t *masks = g_stream_expert_cache_valid_mask[layer];
+        const uint32_t *hot_row = g_stream_expert_cache_route_hotness[layer];
+        const int protect_this_layer = (layer == protect_layer && protect_ids && n_protect);
+        for (uint32_t word = 0; word < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT / 64u; word++) {
+            uint64_t bits = masks[word];
+            while (bits) {
+                const uint32_t bit = (uint32_t)__builtin_ctzll(bits);
+                bits &= bits - 1ull;
+                const uint32_t expert = (word << 6) + bit;
+                scan_entries++;
+                const uint32_t hotness = hot_row[expert];
+                if (victim_count == n_needed && hotness > worst_hotness) {
+                    continue;
                 }
-            }
-            if (hotness < victim_hotness[worst] ||
-                (hotness == victim_hotness[worst] &&
-                 last_used < victim_last_used[worst])) {
-                victim_layers[worst] = layer;
-                victim_experts[worst] = expert;
-                victim_hotness[worst] = hotness;
-                victim_last_used[worst] = last_used;
+                ds4_gpu_stream_expert_cache_entry *e =
+                    &g_stream_expert_cache[layer][expert];
+                if (!ds4_gpu_stream_expert_cache_entry_reusable(e,
+                                                                gate_expert_bytes,
+                                                                down_expert_bytes)) {
+                    continue;
+                }
+                if (ds4_gpu_stream_expert_cache_entry_inflight(e)) {
+                    skipped_inflight = 1;
+                    continue;
+                }
+                if (protect_this_layer &&
+                    ds4_gpu_stream_expert_cache_entry_protected(layer,
+                                                                expert,
+                                                                protect_layer,
+                                                                protect_ids,
+                                                                n_protect)) {
+                    continue;
+                }
+
+                const uint64_t last_used = e->last_used;
+                if (victim_count < n_needed) {
+                    victim_layers[victim_count] = layer;
+                    victim_experts[victim_count] = expert;
+                    victim_hotness[victim_count] = hotness;
+                    victim_last_used[victim_count] = last_used;
+                    victim_count++;
+                    if (victim_count == n_needed) {
+                        worst = 0;
+                        for (uint32_t i = 1; i < victim_count; i++) {
+                            if (victim_hotness[i] > victim_hotness[worst] ||
+                                (victim_hotness[i] == victim_hotness[worst] &&
+                                 victim_last_used[i] > victim_last_used[worst])) {
+                                worst = i;
+                            }
+                        }
+                        worst_hotness = victim_hotness[worst];
+                    }
+                    continue;
+                }
+
+                if (hotness < victim_hotness[worst] ||
+                    (hotness == victim_hotness[worst] &&
+                     last_used < victim_last_used[worst])) {
+                    victim_layers[worst] = layer;
+                    victim_experts[worst] = expert;
+                    victim_hotness[worst] = hotness;
+                    victim_last_used[worst] = last_used;
+                    worst = 0;
+                    for (uint32_t i = 1; i < victim_count; i++) {
+                        if (victim_hotness[i] > victim_hotness[worst] ||
+                            (victim_hotness[i] == victim_hotness[worst] &&
+                             victim_last_used[i] > victim_last_used[worst])) {
+                            worst = i;
+                        }
+                    }
+                    worst_hotness = victim_hotness[worst];
+                }
             }
         }
     }
@@ -17271,6 +17327,7 @@ ds4_gpu_stream_expert_cache_install_loaded(
         e->slab_slot = 0;
     }
     e->valid = 1;
+    g_stream_expert_cache_valid_mask[layer][expert >> 6] |= (UINT64_C(1) << (expert & 63u));
     g_stream_expert_cache_layer_count[layer]++;
     if (g_stream_expert_cache_entry_count < UINT32_MAX) {
         g_stream_expert_cache_entry_count++;
