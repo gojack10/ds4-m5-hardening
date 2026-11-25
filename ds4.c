@@ -43704,9 +43704,11 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
         const uint32_t flush_layers = ds41_decode_flush_layers();
         /* the first flush follows layer 0, so the GPU starts a token early;
          * streamed single-host decode already flushes twice per layer around
-         * expert run-ahead, so skip the redundant post-layer stub CB unless
-         * DS4_METAL_V41_DECODE_FLUSH_LAYERS is explicitly configured. */
+         * expert run-ahead. Skipping the post-layer stub CB is opt-in
+         * (DS4_METAL_V41_SKIP_STREAM_LAYER_FLUSH=1): on November 25 it timed
+         * 0.7 ms slower per token at 32K than keeping the flush. */
         const bool skip_stream_flush = g->streaming && g->tp_world == 1 &&
+            getenv("DS4_METAL_V41_SKIP_STREAM_LAYER_FLUSH") != NULL &&
             !getenv("DS4_METAL_V41_DECODE_FLUSH_LAYERS");
 #ifdef __APPLE__
         const bool tp_inline_gates = g->tp_world == 2 && ds4_gpu_tp_decode_inline_gates();
