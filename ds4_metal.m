@@ -35208,12 +35208,42 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
     }
 
     const NSUInteger nr0 = (NSUInteger)args->nr0;
-    const NSUInteger rows_per_group = rows_per_group_is_nr0 ? nr0 : nr0 * nsg;
-    const NSUInteger row_groups = ((NSUInteger)args->ne01 + rows_per_group - 1u) / rows_per_group;
     const NSUInteger pairs = (NSUInteger)args->nei0 * (NSUInteger)args->nei1;
 
+    id<MTLComputePipelineState> exec_pipeline = pipeline;
+    NSUInteger exec_nsg = nsg;
+    NSUInteger exec_smem = threadgroup_bytes;
+    if (pipeline == g_moe_mul_mv_addr_iq2_xxs_pair_swiglu_masked_pipeline &&
+        !rows_per_group_is_nr0 && nr0 == 4u && act->write_clamped == 0 &&
+        (args->ne00 % 256) == 0 && !g_quality_mode) {
+        static int fast_iq2_mode = -1;
+        static int fast_iq2_nsg = -1;
+        if (fast_iq2_mode < 0) {
+            const char *e = getenv("DS4_METAL_IQ2_FAST_MODE");
+            fast_iq2_mode = (e && *e) ? atoi(e) : 2;
+            const char *en = getenv("DS4_METAL_IQ2_FAST_NSG");
+            fast_iq2_nsg = (en && *en) ? atoi(en) : (fast_iq2_mode == 2 ? 4 : 2);
+            if (fast_iq2_nsg != 2 && fast_iq2_nsg != 4) fast_iq2_nsg = 4;
+        }
+        if (fast_iq2_mode == 1 || fast_iq2_mode == 2) {
+            const char *fn_name = fast_iq2_mode == 2
+                ? "kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_fast8_f32"
+                : "kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_fast32_f32";
+            id<MTLComputePipelineState> fast_pso =
+                ds4_gpu_get_mul_mv_pipeline(fn_name, (int16_t)fast_iq2_nsg);
+            if (fast_pso && fast_pso.maxTotalThreadsPerThreadgroup >= 32u * (NSUInteger)fast_iq2_nsg) {
+                exec_pipeline = fast_pso;
+                exec_nsg = (NSUInteger)fast_iq2_nsg;
+                exec_smem = 0u;
+            }
+        }
+    }
+
+    const NSUInteger rows_per_group = rows_per_group_is_nr0 ? nr0 : nr0 * exec_nsg;
+    const NSUInteger row_groups = ((NSUInteger)args->ne01 + rows_per_group - 1u) / rows_per_group;
+
     id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-    [enc setComputePipelineState:pipeline];
+    [enc setComputePipelineState:exec_pipeline];
     [enc setBytes:args  length:sizeof(*args)  atIndex:0];
     [enc setBytes:act   length:sizeof(*act)   atIndex:1];
     [enc setBytes:split length:sizeof(*split) atIndex:2];
@@ -35230,11 +35260,11 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
         [enc useResource:entries[i]->gate_buffer usage:MTLResourceUsageRead];
         [enc useResource:entries[i]->up_buffer usage:MTLResourceUsageRead];
     }
-    if (threadgroup_bytes != 0) {
-        [enc setThreadgroupMemoryLength:threadgroup_bytes atIndex:0];
+    if (exec_smem != 0) {
+        [enc setThreadgroupMemoryLength:exec_smem atIndex:0];
     }
     [enc dispatchThreadgroups:MTLSizeMake(row_groups, 1, pairs)
-         threadsPerThreadgroup:MTLSizeMake(32, nsg, 1)];
+         threadsPerThreadgroup:MTLSizeMake(32, exec_nsg, 1)];
     ds4_gpu_end_compute_encoder(cb, enc);
     return 1;
 }
@@ -35272,11 +35302,41 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(
         return 0;
     }
 
-    const NSUInteger rows_per_group = (NSUInteger)args->nr0 * nsg;
+    id<MTLComputePipelineState> exec_pipeline = pipeline;
+    NSUInteger exec_nr0 = (NSUInteger)args->nr0;
+    NSUInteger exec_nsg = nsg;
+    NSUInteger exec_smem = threadgroup_bytes;
+    if (pipeline == g_moe_mul_mv_addr_q2_k_sum6_masked_pipeline &&
+        exec_nr0 == 4u && (args->ne00 / 256) >= 4 && !g_quality_mode) {
+        static int fast_q2k_mode = -1;
+        static int fast_q2k_nsg = -1;
+        if (fast_q2k_mode < 0) {
+            const char *e = getenv("DS4_METAL_Q2K_FAST_MODE");
+            fast_q2k_mode = (e && *e) ? atoi(e) : 1;
+            const char *en = getenv("DS4_METAL_Q2K_FAST_NSG");
+            fast_q2k_nsg = (en && *en) ? atoi(en) : 4;
+            if (fast_q2k_nsg != 2 && fast_q2k_nsg != 4) fast_q2k_nsg = 4;
+        }
+        if (fast_q2k_mode == 1 || fast_q2k_mode == 2) {
+            const char *fn_name = fast_q2k_mode == 2
+                ? "kernel_mul_mv_addr_q2_K_sum6_masked_fast_nr2_f32"
+                : "kernel_mul_mv_addr_q2_K_sum6_masked_fast_f32";
+            id<MTLComputePipelineState> fast_pso =
+                ds4_gpu_get_mul_mv_pipeline(fn_name, (int16_t)fast_q2k_nsg);
+            if (fast_pso && fast_pso.maxTotalThreadsPerThreadgroup >= 32u * (NSUInteger)fast_q2k_nsg) {
+                exec_pipeline = fast_pso;
+                exec_nr0 = fast_q2k_mode == 2 ? 2u : 4u;
+                exec_nsg = (NSUInteger)fast_q2k_nsg;
+                exec_smem = 0u;
+            }
+        }
+    }
+
+    const NSUInteger rows_per_group = exec_nr0 * exec_nsg;
     const NSUInteger row_groups = ((NSUInteger)args->ne01 + rows_per_group - 1u) / rows_per_group;
 
     id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
-    [enc setComputePipelineState:pipeline];
+    [enc setComputePipelineState:exec_pipeline];
     [enc setBytes:args  length:sizeof(*args)  atIndex:0];
     [enc setBytes:split length:sizeof(*split) atIndex:1];
     [enc setBuffer:addrs offset:0 atIndex:2];
@@ -35287,11 +35347,11 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(
         if ((split->active_mask & (1u << i)) == 0) continue;
         [enc useResource:entries[i]->down_buffer usage:MTLResourceUsageRead];
     }
-    if (threadgroup_bytes != 0) {
-        [enc setThreadgroupMemoryLength:threadgroup_bytes atIndex:0];
+    if (exec_smem != 0) {
+        [enc setThreadgroupMemoryLength:exec_smem atIndex:0];
     }
     [enc dispatchThreadgroups:MTLSizeMake(row_groups, (NSUInteger)args->nei1, 1)
-         threadsPerThreadgroup:MTLSizeMake(32, nsg, 1)];
+         threadsPerThreadgroup:MTLSizeMake(32, exec_nsg, 1)];
     ds4_gpu_end_compute_encoder(cb, enc);
     return 1;
 }
