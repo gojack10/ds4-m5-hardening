@@ -10780,6 +10780,9 @@ struct server {
     pthread_t decode_thread;
     int default_tokens;
     kv_disk_cache kv;
+    /* DeepSeek V4.1 keeps its checkpoint rows in one file that holds a single
+     * token history, so only the frontier live at shutdown is saved to it. */
+    bool kv_shutdown_only;
     tool_memory tool_mem;
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
@@ -12332,6 +12335,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                             const char *cache_text_key,
                                             const char *protected_sha) {
     if (!s || !slot) return false;
+    if (s->kv_shutdown_only && strcmp(reason, "shutdown") != 0) return false;
     /* An ambiguous session cannot be keyed by its rendered bytes: the same
      * bytes tokenize differently when a spelling is syntax or content. */
     if (slot->session_ambiguous) return false;
@@ -17967,6 +17971,19 @@ int main(int argc, char **argv) {
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
+    }
+    if (s.kv.enabled) {
+        char *rows = ds4_kvstore_path_join(s.kv.dir, "deepseek-v41.rows");
+        for (int i = 0; i < s.slot_count; i++) {
+            if (ds4_session_set_ds41_rows_path(s.slots[i].session, rows))
+                s.kv_shutdown_only = true;
+        }
+        free(rows);
+        if (s.kv_shutdown_only) {
+            server_log(DS4_LOG_KVCACHE,
+                       "ds4-server: kv cache saves at shutdown only; rows are appended to %s/deepseek-v41.rows",
+                       s.kv.dir);
+        }
     }
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,
