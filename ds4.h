@@ -709,6 +709,12 @@ int ds4_session_eval_output_head_from_hc(ds4_session *s,
 #define DS4_SESSION_LAYER_PAYLOAD_U32_FIELDS 14u
 
 uint64_t ds4_session_payload_bytes(ds4_session *s);
+/* DeepSeek V4.1 only: keep the compressed and index rows of this session's
+ * payloads in the file at `path`, written in place, so a save writes only the
+ * rows past the token history the file already holds. Payloads then carry the
+ * rest and load only beside that file. NULL restores self-contained payloads.
+ * Returns whether the session now uses a row file. */
+bool ds4_session_set_ds41_rows_path(ds4_session *s, const char *path);
 int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
                               char *err, size_t errlen);
 int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,

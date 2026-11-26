@@ -64086,6 +64086,7 @@ struct ds4_session {
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     ds41_gpu_graph ds41_graph;
     bool ds41_graph_ready;
+    char *ds41_rows_path; /* ds4_session_set_ds41_rows_path */
 #endif
     ds4_gpu_graph graph;
     ds4_glm_gpu_graph glm_graph;
@@ -66330,12 +66331,203 @@ static uint32_t ds41_state_spans(ds41_gpu_graph *g, uint32_t pos,
     return n;
 }
 
-static uint64_t ds41_payload_body_bytes(ds41_gpu_graph *g, uint32_t pos) {
-    ds41_state_span spans[54];
+/* What a payload carries of that state: all of it, or all but the owner
+ * caches when those live in the row file. */
+static uint32_t ds41_payload_spans(ds41_gpu_graph *g, uint32_t pos, bool rows_file,
+                                   ds41_state_span spans[54]) {
     const uint32_t n = ds41_state_spans(g, pos, spans);
+    if (!rows_file) return n;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        bool owner_cache = false;
+        for (uint32_t k = 0; k < 4; k++)
+            owner_cache |= spans[i].tensor == g->compressed[k] ||
+                           spans[i].tensor == g->index_cache[k];
+        if (!owner_cache) spans[kept++] = spans[i];
+    }
+    return kept;
+}
+
+static uint64_t ds41_payload_body_bytes(ds41_gpu_graph *g, uint32_t pos, bool rows_file) {
+    ds41_state_span spans[54];
+    const uint32_t n = ds41_payload_spans(g, pos, rows_file, spans);
     uint64_t bytes = ((uint64_t)pos + DS4_N_VOCAB) * sizeof(float);
     for (uint32_t i = 0; i < n; i++) bytes += spans[i].bytes;
     return bytes;
+}
+
+/* V4.1 row file.
+ *
+ * An owner cache row is written once, when its token position is reached, and
+ * depends only on the tokens up to there. A session at 400K tokens holds about
+ * 2.5 GB of them, and a payload that carries them writes all of it at every
+ * save. The row file keeps them outside the payload: a header, the token
+ * history the rows belong to, then each owner's compressed and index rows at a
+ * fixed offset sized for the context. A save compares the session's tokens
+ * with the file's and writes only the rows past their common prefix.
+ *
+ * The file holds one history. A payload that uses it carries the rest of the
+ * state and loads only while the file still holds that payload's tokens. */
+#define DS41_ROWS_MAGIC UINT32_C(0x52313444) /* "D41R" */
+#define DS41_ROWS_VERSION UINT32_C(1)
+#define DS41_ROWS_HEADER_BYTES 64u
+#define DS41_PAYLOAD_INLINE UINT32_C(0x413431)    /* owner caches in the payload */
+#define DS41_PAYLOAD_ROWS_FILE UINT32_C(0x523431) /* owner caches in the row file */
+
+static uint64_t ds41_rows_offset(uint32_t ctx, uint32_t owner, bool index) {
+    uint64_t off = DS41_ROWS_HEADER_BYTES + (uint64_t)ctx * sizeof(uint32_t);
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint64_t cap = ctx / (i < 3 ? 2u : 1u) + 1u;
+        if (i == owner && !index) break;
+        off += cap * 512u * sizeof(float);
+        if (i == owner) break;
+        off += cap * 128u * sizeof(float);
+    }
+    return off;
+}
+
+static bool ds41_rows_flush(FILE *fp) {
+    if (fflush(fp) != 0) return false;
+#ifdef F_FULLFSYNC
+    if (fcntl(fileno(fp), F_FULLFSYNC) == 0) return true;
+#endif
+    return fsync(fileno(fp)) == 0;
+}
+
+/* `valid` counts the leading tokens whose rows are on disk. */
+static bool ds41_rows_read_header(FILE *fp, uint32_t *ctx, uint32_t *valid) {
+    uint8_t h[DS41_ROWS_HEADER_BYTES];
+    if (fseeko(fp, 0, SEEK_SET) != 0 || fread(h, 1, sizeof(h), fp) != sizeof(h) ||
+        payload_get_u32(h) != DS41_ROWS_MAGIC ||
+        payload_get_u32(h + 4) != DS41_ROWS_VERSION ||
+        payload_get_u32(h + 12) != DS4_N_VOCAB) return false;
+    *ctx = payload_get_u32(h + 8);
+    *valid = payload_get_u32(h + 16);
+    return *ctx != 0 && *ctx <= 1048576u && *valid <= *ctx;
+}
+
+static bool ds41_rows_write_header(FILE *fp, uint32_t ctx, uint32_t valid) {
+    uint8_t h[DS41_ROWS_HEADER_BYTES] = {0};
+    payload_put_u32(h, DS41_ROWS_MAGIC);
+    payload_put_u32(h + 4, DS41_ROWS_VERSION);
+    payload_put_u32(h + 8, ctx);
+    payload_put_u32(h + 12, DS4_N_VOCAB);
+    payload_put_u32(h + 16, valid);
+    return fseeko(fp, 0, SEEK_SET) == 0 && fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
+           ds41_rows_flush(fp);
+}
+
+/* How many of the file's first `limit` tokens lead `tokens`. A file too short
+ * to hold them shares none. */
+static uint32_t ds41_rows_common(FILE *fp, const ds4_tokens *tokens, uint32_t limit,
+                                 uint8_t *buf) {
+    uint32_t n = 0;
+    if (fseeko(fp, DS41_ROWS_HEADER_BYTES, SEEK_SET) != 0) return 0;
+    while (n < limit) {
+        const uint32_t cap = DS4_SESSION_IO_CHUNK / 4u;
+        const uint32_t count = limit - n < cap ? limit - n : cap;
+        if (fread(buf, 4, count, fp) != count) return 0;
+        for (uint32_t i = 0; i < count; i++, n++)
+            if (payload_get_u32(buf + (size_t)i * 4u) != (uint32_t)tokens->v[n]) return n;
+    }
+    return n;
+}
+
+/* Copy the owner cache rows of token positions [from, pos) between the graph
+ * and the file. A ratio-2 row covers two tokens, so the row that holds `from`
+ * is copied with it. */
+static int ds41_rows_copy(FILE *fp, ds41_gpu_graph *g, uint32_t ctx, uint32_t from,
+                          uint32_t pos, bool save, uint8_t *buf, char *err, size_t errlen) {
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t ratio = i < 3 ? 2u : 1u;
+        const uint64_t first = from / ratio, rows = pos / ratio - first;
+        ds4_gpu_tensor *tensor[2] = {g->compressed[i], g->index_cache[i]};
+        const uint64_t row_bytes[2] = {512u * sizeof(float), 128u * sizeof(float)};
+        for (uint32_t k = 0; k < 2; k++) {
+            const uint64_t off = first * row_bytes[k], bytes = rows * row_bytes[k];
+            if (fseeko(fp, (off_t)(ds41_rows_offset(ctx, i, k != 0) + off), SEEK_SET) != 0) {
+                payload_set_err(err, errlen, "failed to seek V4.1 row file");
+                return 1;
+            }
+            if (save ? payload_write_tensor_span(fp, tensor[k], off, bytes, buf,
+                                                 DS4_SESSION_IO_CHUNK, err, errlen)
+                     : payload_read_tensor_span(fp, tensor[k], off, bytes, buf,
+                                                DS4_SESSION_IO_CHUNK, NULL, err, errlen))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* Bring the row file up to this frontier. Rows the file already holds for the
+ * same leading tokens stay; the rest are written in place. The valid count
+ * drops before a row it covers is overwritten and rises only once the new rows
+ * are on disk, so a payload never finds rows that differ from its tokens. */
+static int ds41_rows_save(ds41_gpu_graph *g, const char *path, const ds4_tokens *tokens,
+                          char *err, size_t errlen) {
+    const uint32_t pos = (uint32_t)tokens->len;
+    FILE *fp = fopen(path, "r+b");
+    if (!fp && errno == ENOENT) fp = fopen(path, "w+b");
+    if (!fp) {
+        payload_set_err(err, errlen, "failed to open V4.1 row file");
+        return 1;
+    }
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    uint32_t ctx = 0, valid = 0;
+    const bool usable = ds41_rows_read_header(fp, &ctx, &valid) && ctx == g->ctx;
+    if (!usable) valid = 0;
+    const uint32_t common = ds41_rows_common(fp, tokens, valid < pos ? valid : pos, buf);
+    const char *fail = NULL;
+    int rc = 0;
+    if (common < pos) {
+        if ((!usable || valid != common) && !ds41_rows_write_header(fp, g->ctx, common))
+            fail = "failed to write V4.1 row file header";
+        else if (fseeko(fp, (off_t)(DS41_ROWS_HEADER_BYTES + (uint64_t)common * 4u),
+                        SEEK_SET) != 0)
+            fail = "failed to seek V4.1 row file";
+        for (uint32_t i = common; !fail && !rc && i < pos; i++)
+            rc = payload_write_u32(fp, (uint32_t)tokens->v[i], err, errlen);
+        if (!fail && !rc) rc = ds41_rows_copy(fp, g, g->ctx, common, pos, true, buf, err, errlen);
+        if (!fail && !rc && !(ds41_rows_flush(fp) && ds41_rows_write_header(fp, g->ctx, pos)))
+            fail = "failed to commit V4.1 row file";
+    }
+    free(buf);
+    if (fclose(fp) != 0 && !fail && !rc) fail = "failed to close V4.1 row file";
+    if (fail) {
+        payload_set_err(err, errlen, fail);
+        rc = 1;
+    }
+    if (!rc) {
+        uint64_t bytes = (uint64_t)(pos - common) * 4u;
+        for (uint32_t i = 0; i < 4; i++) {
+            const uint32_t ratio = i < 3 ? 2u : 1u;
+            bytes += (uint64_t)(pos / ratio - common / ratio) * (512u + 128u) * sizeof(float);
+        }
+        fprintf(stderr, "ds4: V4.1 row file kept %u tokens and wrote %u more (%.1f MiB)\n",
+                common, pos - common, (double)bytes / (1024.0 * 1024.0));
+    }
+    return rc;
+}
+
+/* Open the row file for a payload, which loads only from the rows of its own
+ * tokens. */
+static FILE *ds41_rows_open(const char *path, const ds4_tokens *tokens, uint32_t *ctx,
+                            uint8_t *buf, char *err, size_t errlen) {
+    const uint32_t pos = (uint32_t)tokens->len;
+    uint32_t valid = 0;
+    FILE *fp = path ? fopen(path, "rb") : NULL;
+    if (!fp) {
+        payload_set_err(err, errlen, path ? "V4.1 row file is missing"
+                                          : "V4.1 snapshot needs a row file and none is set");
+        return NULL;
+    }
+    if (!ds41_rows_read_header(fp, ctx, &valid) || valid < pos ||
+        ds41_rows_common(fp, tokens, pos, buf) != pos) {
+        payload_set_err(err, errlen, "V4.1 row file holds a different token history");
+        fclose(fp);
+        return NULL;
+    }
+    return fp;
 }
 
 static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
@@ -66345,9 +66537,13 @@ static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
         payload_set_err(err, errlen, "V4.1 graph has no complete frontier to save");
         return 1;
     }
+    const bool rows_file = s->ds41_rows_path != NULL;
+    if (rows_file && ds41_rows_save(g, s->ds41_rows_path, &s->checkpoint, err, errlen))
+        return 1;
     const uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS] = {
         DS4_SESSION_PAYLOAD_MAGIC, DS4_SESSION_PAYLOAD_VERSION,
-        g->ctx, 1, 128, 128, g->ctx + 1u, g->pos, 40, 512, 128, DS4_N_VOCAB, 0x413431u
+        g->ctx, 1, 128, 128, g->ctx + 1u, g->pos, 40, 512, 128, DS4_N_VOCAB,
+        rows_file ? DS41_PAYLOAD_ROWS_FILE : DS41_PAYLOAD_INLINE
     };
     for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++)
         if (payload_write_u32(fp, h[i], err, errlen)) return 1;
@@ -66355,7 +66551,7 @@ static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
         if (payload_write_u32(fp, (uint32_t)s->checkpoint.v[i], err, errlen)) return 1;
     if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * 4u, err, errlen)) return 1;
     ds41_state_span spans[54];
-    const uint32_t n = ds41_state_spans(g, g->pos, spans);
+    const uint32_t n = ds41_payload_spans(g, g->pos, rows_file, spans);
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
     int rc = 0;
     for (uint32_t i = 0; i < n && !rc; i++)
@@ -66369,10 +66565,12 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
                               uint64_t remaining, char *err, size_t errlen) {
     ds41_gpu_graph *g = &s->ds41_graph;
     const uint32_t pos = h[7];
+    const bool rows_file = h[12] == DS41_PAYLOAD_ROWS_FILE;
     if (!s->ds41_graph_ready || !pos || pos >= g->ctx || pos >= h[2] || h[2] > 1048576u ||
         h[3] != 1 || h[4] != 128 || h[5] != 128 || h[6] != h[2] + 1u ||
         h[8] != 40 || h[9] != 512 || h[10] != 128 || h[11] != DS4_N_VOCAB ||
-        h[12] != 0x413431u || remaining != ds41_payload_body_bytes(g, pos)) {
+        (h[12] != DS41_PAYLOAD_INLINE && !rows_file) ||
+        remaining != ds41_payload_body_bytes(g, pos, rows_file)) {
         payload_set_err(err, errlen, "invalid V4.1 snapshot dimensions or size");
         return 1;
     }
@@ -66387,6 +66585,13 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
         }
         token_vec_push(&tokens, (int)token);
     }
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    FILE *rows = NULL;
+    uint32_t rows_ctx = 0;
+    /* Checked before the live state is given up. */
+    if (!rc && rows_file &&
+        !(rows = ds41_rows_open(s->ds41_rows_path, &tokens, &rows_ctx, buf, err, errlen)))
+        rc = 1;
     if (!rc && !ds4_gpu_synchronize()) rc = 1;
     if (!rc) {
         s->checkpoint_valid = false;
@@ -66398,12 +66603,11 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
             rc = 1;
         }
         ds41_state_span spans[54];
-        const uint32_t n = ds41_state_spans(g, pos, spans);
-        uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+        const uint32_t n = ds41_payload_spans(g, pos, rows_file, spans);
         for (uint32_t i = 0; i < n && !rc; i++)
             rc = payload_read_tensor_span(fp, spans[i].tensor, 0, spans[i].bytes,
                                            buf, DS4_SESSION_IO_CHUNK, &remaining, err, errlen);
-        free(buf);
+        if (!rc && rows) rc = ds41_rows_copy(rows, g, rows_ctx, 0, pos, false, buf, err, errlen);
         if (!rc) {
             ds41_graph_reset(g);
             for (uint32_t i = 0; i < 3 && i < pos; i++)
@@ -66415,6 +66619,8 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
             s->checkpoint_valid = true;
         }
     }
+    if (rows) fclose(rows);
+    free(buf);
     ds4_tokens_free(&tokens);
     return rc;
 }
@@ -66449,7 +66655,8 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
         if (!s->ds41_graph_ready || !s->ds41_graph.valid ||
             s->ds41_graph.pos != (uint32_t)s->checkpoint.len) return 0;
         return DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) +
-               ds41_payload_body_bytes(&s->ds41_graph, (uint32_t)s->checkpoint.len);
+               ds41_payload_body_bytes(&s->ds41_graph, (uint32_t)s->checkpoint.len,
+                                       s->ds41_rows_path != NULL);
     }
 #endif
     if (ds4_session_is_cpu(s)) {
@@ -66492,6 +66699,20 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     bytes += session_payload_live_tensor_bytes(g, (uint32_t)s->checkpoint.len);
     return bytes;
 #endif
+}
+
+bool ds4_session_set_ds41_rows_path(ds4_session *s, const char *path) {
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (s && !s->distributed && ds4_session_is_ds41(s)) {
+        free(s->ds41_rows_path);
+        s->ds41_rows_path = path ? ds4_strdup(path) : NULL;
+        return path != NULL;
+    }
+#else
+    (void)s;
+    (void)path;
+#endif
+    return false;
 }
 
 int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
@@ -77952,6 +78173,9 @@ void ds4_session_free(ds4_session *s) {
     }
 #ifndef DS4_NO_GPU
     ds4_session_print_dspark_stats(s);
+#endif
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    free(s->ds41_rows_path);
 #endif
     ds4_dist_session_free(s->distributed);
     if (ds4_session_is_cpu(s)) {
