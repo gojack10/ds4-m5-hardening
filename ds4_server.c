@@ -17312,12 +17312,6 @@ static int server_prepare_v41(server_config *cfg) {
         fprintf(stderr, "ds4-server: V4.1 steering requires single-process Metal without speculative or distributed/tensor-parallel modes\n");
         return 2;
     }
-    /* Disk-cache headers carry model/quant identity but no intervention identity.
-     * Live slots are safe: every slot has this one immutable startup setting. */
-    if (cfg->kv_disk_dir) {
-        fprintf(stderr, "ds4-server: --kv-disk-dir is incompatible with V4.1 steering; disk caches do not identify the intervention (live KV reuse remains enabled)\n");
-        return 2;
-    }
     FILE *fp = fopen(path, "rb");
     unsigned char header[DS41_DIRECTION_HEADER];
     ds41_direction *direction = malloc(sizeof(*direction));
@@ -17340,6 +17334,30 @@ static int server_prepare_v41(server_config *cfg) {
     if (!valid) {
         fprintf(stderr, "ds4-server: V4.1 direction rejected: %s\n", error);
         return 2;
+    }
+    /* Disk-cache headers carry model/quant identity but no intervention identity,
+     * so a steered server keeps its checkpoints in a folder named for the
+     * steering: another direction file, strength or sign never finds them. */
+    if (cfg->kv_disk_dir) {
+        fp = fopen(path, "rb");
+        long size = fp && fseek(fp, 0, SEEK_END) == 0 ? ftell(fp) : -1;
+        size_t extra = sizeof(cfg->v41_strength) + 1;
+        unsigned char *bytes = size >= 0 ? malloc((size_t)size + extra) : NULL;
+        bool loaded = bytes && fseek(fp, 0, SEEK_SET) == 0 &&
+                    fread(bytes, 1, (size_t)size, fp) == (size_t)size;
+        if (fp) fclose(fp);
+        if (!loaded) {
+            free(bytes);
+            fprintf(stderr, "ds4-server: could not read the V4.1 direction to name its KV folder\n");
+            return 2;
+        }
+        memcpy(bytes + size, &cfg->v41_strength, sizeof(cfg->v41_strength));
+        bytes[size + extra - 1] = cfg->v41_positive_only;
+        char sha[41], name[32];
+        ds4_kvstore_sha1_bytes_hex(bytes, (size_t)size + extra, sha);
+        free(bytes);
+        snprintf(name, sizeof(name), "steer-%.12s", sha);
+        cfg->kv_disk_dir = ds4_kvstore_path_join(cfg->kv_disk_dir, name);
     }
     cfg->v41_direction_file = path;
     cfg->engine.directional_steering_file = NULL;
