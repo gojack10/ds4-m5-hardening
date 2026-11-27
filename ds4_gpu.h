@@ -250,6 +250,10 @@ typedef struct {
 int ds4_gpu_terminal_close(uint64_t ticket, ds4_terminal_receipt *receipt);
 int ds4_gpu_terminal_status(uint64_t ticket, ds4_terminal_receipt *receipt);
 int ds4_gpu_terminal_release(uint64_t ticket);
+/* 1 while a clean terminal close holds: every submitted command buffer has
+ * completed and none can be submitted, so CPU reads of shared tensors are
+ * final without a synchronize (which would submit and poison the receipt). */
+int ds4_gpu_terminal_drained(void);
 /* Atomic retained-pause -> irreversible cancelled hold. Never opens admission. */
 int ds4_gpu_freeze_retire(uint64_t ticket);
 int ds4_gpu_freeze_retired_status(uint64_t ticket, ds4_terminal_receipt *receipt);

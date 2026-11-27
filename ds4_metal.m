@@ -12164,6 +12164,16 @@ int ds4_gpu_freeze_retired_status(uint64_t ticket, ds4_terminal_receipt *r) {
     return ok;
 }
 
+int ds4_gpu_terminal_drained(void) {
+    ds4_terminal_receipt r;
+    pthread_mutex_lock(&g_freeze_mu);
+    ds4_freeze_reap();
+    (void)ds4_terminal_snapshot(g_terminal_ticket, &r);
+    int ok = r.clean && !ds4_gpu_kv_norm_task_pending();
+    pthread_mutex_unlock(&g_freeze_mu);
+    return ok;
+}
+
 int ds4_gpu_terminal_status(uint64_t ticket, ds4_terminal_receipt *r) {
     pthread_mutex_lock(&g_freeze_mu);
     int ok = !g_retired_pause_ticket && ds4_terminal_snapshot(ticket, r);

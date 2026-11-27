@@ -66530,10 +66530,19 @@ static FILE *ds41_rows_open(const char *path, const ds4_tokens *tokens, uint32_t
     return fp;
 }
 
+/* The managed stop closes GPU admission before shutdown, so a synchronize
+ * would be refused there; the clean close already proves the rows final. */
+static bool ds41_gpu_settled(void) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (ds4_gpu_terminal_drained()) return true;
+#endif
+    return ds4_gpu_synchronize() != 0;
+}
+
 static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     ds41_gpu_graph *g = &s->ds41_graph;
     if (!s->ds41_graph_ready || !g->valid || g->pos != (uint32_t)s->checkpoint.len ||
-        !ds4_gpu_synchronize()) {
+        !ds41_gpu_settled()) {
         payload_set_err(err, errlen, "V4.1 graph has no complete frontier to save");
         return 1;
     }
