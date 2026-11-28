@@ -12227,6 +12227,16 @@ static void kv_cache_log_cb(void *ud, ds4_kvstore_log_type type, const char *msg
     server_log(stype, "%s", msg);
 }
 
+/* True when DS4_FREEZE_DIR holds the proxy's kv-save marker. */
+static bool kv_cache_save_requested(void) {
+    const char *dir = getenv("DS4_FREEZE_DIR");
+    if (!dir || !*dir) return false;
+    char *path = ds4_kvstore_path_join(dir, "kv-save");
+    const bool requested = access(path, F_OK) == 0;
+    free(path);
+    return requested;
+}
+
 static bool kv_cache_open(kv_disk_cache *kc, const char *dir, uint64_t budget_mb,
                           bool reject_different_quant, kv_cache_options opt) {
     return ds4_kvstore_open(kc, dir, budget_mb, reject_different_quant, opt,
@@ -18143,7 +18153,14 @@ int main(int argc, char **argv) {
     while (s.clients > 0) pthread_cond_wait(&s.clients_cv, &s.mu);
     pthread_mutex_unlock(&s.mu);
 
-    for (int i = 0; s.kv.enabled && i < s.slot_count; i++) {
+    /* V4.1 writes its KV only when the chat it holds asked for that: the :8002
+     * proxy leaves DS4_FREEZE_DIR/kv-save just before stopping the engine. */
+    const bool kv_save = s.kv.enabled && (!s.kv_shutdown_only || kv_cache_save_requested());
+    if (s.kv.enabled && !kv_save) {
+        server_log(DS4_LOG_KVCACHE,
+                   "ds4-server: kv cache not saved at shutdown; no chat asked for it");
+    }
+    for (int i = 0; kv_save && i < s.slot_count; i++) {
         server_slot *slot = &s.slots[i];
         const ds4_tokens *tokens = ds4_session_tokens(slot->session);
         if (!tokens || tokens->len < s.kv.opt.min_tokens) continue;
