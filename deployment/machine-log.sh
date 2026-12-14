@@ -2,8 +2,8 @@
 # Append the M5 Max dashboard's per-second machine sample to
 # ~/.dsv4/profile/machine.jsonl while the engine process ENGINE_PID runs.
 # Rows join the recorder's tokens.jsonl by time: sampled_at against ts.
-# Samples are about 3 KB; the file rotates once to machine.1.jsonl at 64 MiB,
-# keeping roughly the last 12 hours in at most 128 MiB.
+# Samples are ~25 KB with full shader-core and bandwidth telemetry; the file
+# rotates once to machine.1.jsonl at 64 MiB (at most 128 MiB retained).
 set -u
 engine_pid="$1"
 out="$HOME/.dsv4/profile/machine.jsonl"

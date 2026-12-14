@@ -55,6 +55,16 @@
 #include "ds4_engram.h"
 #include "ds4_profile.h"
 #include "ds4_tp.h"
+
+static uint64_t g_ds4_env_generation = 0;
+
+uint64_t ds4_env_generation(void) {
+    return g_ds4_env_generation;
+}
+
+void ds4_env_bump_generation(void) {
+    g_ds4_env_generation++;
+}
 #if !defined(DS4_NO_GPU)
 #define DS4_HAS_DEEPSEEK41_GPU 1
 #endif
@@ -20783,6 +20793,7 @@ static bool metal_graph_stream_pagein_touch_range(
         return false;
     }
 
+    const uint64_t prof_t0 = ds4_profile_on() ? ds4_profile_now() : 0;
     const uint8_t *base = (const uint8_t *)model->map;
     const volatile uint8_t *p =
         (const volatile uint8_t *)(base + page_offset);
@@ -20798,6 +20809,7 @@ static bool metal_graph_stream_pagein_touch_range(
         s ^= p[off];
     }
     s ^= p[touch_bytes - 1u];
+    if (prof_t0 && touch_bytes) ds4_profile_read(prof_t0, ds4_profile_now(), page_offset, touch_bytes);
     if (sink) *sink = s;
     if (touched) *touched += touch_bytes;
     return true;
@@ -20818,6 +20830,8 @@ static bool metal_graph_stream_pread_range(
     }
     if (offset > (uint64_t)LLONG_MAX) return false;
 
+    const uint64_t prof_t0 = ds4_profile_on() ? ds4_profile_now() : 0;
+    uint64_t prof_bytes = 0;
     const size_t chunk = 1024u * 1024u;
     uint8_t *buf = xmalloc(chunk);
     uint64_t pos = offset;
@@ -20838,11 +20852,13 @@ static bool metal_graph_stream_pread_range(
         s ^= buf[(size_t)nread - 1u];
         pos += (uint64_t)nread;
         rem -= (uint64_t)nread;
+        prof_bytes += (uint64_t)nread;
         if (read_bytes) {
             *read_bytes = *read_bytes > UINT64_MAX - (uint64_t)nread ?
                 UINT64_MAX : *read_bytes + (uint64_t)nread;
         }
     }
+    if (prof_t0 && prof_bytes) ds4_profile_read(prof_t0, ds4_profile_now(), offset, prof_bytes);
     if (sink) *sink = s;
     free(buf);
     return ok;
@@ -41134,6 +41150,7 @@ typedef struct {
     unsigned char model_sha256[32];
     float alpha;
     bool writer_positive_only;
+    char path[256];
 } ds41_intervention;
 
 typedef struct {
@@ -43604,10 +43621,13 @@ static bool ds41_moe_expand_batch(ds41_prefill_row *b, const ds4_model *m,
  * first buffer while the host encodes the rest. 0 keeps one buffer per token. */
 static uint32_t ds41_decode_flush_layers(void) {
     static int cached = -1;
-    if (cached < 0) {
+    static uint64_t gen = UINT64_MAX;
+    const uint64_t env_gen = ds4_env_generation();
+    if (cached < 0 || gen != env_gen) {
         const char *env = getenv("DS4_METAL_V41_DECODE_FLUSH_LAYERS");
         cached = env && *env ? atoi(env) : 2;
         if (cached < 0) cached = 0;
+        gen = env_gen;
     }
     return (uint32_t)cached;
 }
@@ -44121,7 +44141,12 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
      * (DS4_METAL_DISABLE_V41_SUFFIX_ALL=1: whole tiles only). Fresh prompts
      * of 384-511 rows changed the output, so pruning starts at 512. */
     static int suffix_all_off = -1;
-    if (suffix_all_off < 0) suffix_all_off = getenv("DS4_METAL_DISABLE_V41_SUFFIX_ALL") != NULL;
+    static uint64_t suffix_all_gen = UINT64_MAX;
+    const uint64_t env_gen = ds4_env_generation();
+    if (suffix_all_off < 0 || suffix_all_gen != env_gen) {
+        suffix_all_off = getenv("DS4_METAL_DISABLE_V41_SUFFIX_ALL") != NULL;
+        suffix_all_gen = env_gen;
+    }
     const bool suffix_all = !suffix_all_off && !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX") &&
         !g->quality && g->tp_world == 1 && !g->streaming &&
         !g->image_count && total_count >= 512u && total_count < 8192u && total_count <= g->carry_cap;
@@ -44130,6 +44155,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         total_count > g->ctx - g->pos || g->imatrix || !ds41_tp_batch_enabled(g))
         return false;
     const bool profile = getenv("DS4_METAL_GRAPH_PREFILL_PROFILE") != NULL;
+    const bool prof_rec = ds4_profile_on() != 0;
+    const bool want_layer_timing = profile || prof_rec;
     const bool stage_profile = getenv("DS4_METAL_V41_STAGE_PROFILE") != NULL;
     const bool batch_moe = !getenv("DS4_METAL_DISABLE_V41_BATCH_MOE");
     const bool batch_attention = !getenv("DS4_METAL_DISABLE_V41_BATCH_ATTN");
@@ -44188,7 +44215,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
          * while the intervening encoder layers run. The table stays on disk. */
         if (il == 2u) engram_prefetched = overlap_engram &&
             ds41_engram_prefetch_start(&engram_prefetch, g, 1, total_count);
-        const double t0 = profile ? now_sec() : 0;
+        const uint64_t ns0 = want_layer_timing ? ds4_profile_now() : 0;
+        const double t0 = (profile && !ns0) ? now_sec() : 0;
         if (g->streaming) {
 #ifdef __APPLE__
             const uint32_t first_count = total_count < encoder_chunk ? total_count : encoder_chunk;
@@ -44236,7 +44264,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                         false, true, false, false, &prepare, 1);
 #endif
         }
-        const double t_map = profile ? now_sec() : 0;
+        const uint64_t ns_map = want_layer_timing ? ds4_profile_now() : 0;
+        const double t_map = (profile && !ns_map) ? now_sec() : 0;
         /* Keep the decoder suffix's established matrix partitions; unlike
          * the encoder, its shrinking tail is not aligned to large tiles. */
         const uint32_t chunk = wide && il >= 20u && encoder_chunk > 2048u ? 2048u : encoder_chunk;
@@ -44330,7 +44359,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 if (ok) ok = ds41_carry_copy(g, off, count, false);
             }
             if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
-            const double t_ready = profile ? now_sec() : 0;
+            const uint64_t ns_ready = want_layer_timing ? ds4_profile_now() : 0;
+            const double t_ready = (profile && !ns_ready) ? now_sec() : 0;
             if (ok && ds41_engram_layer(il)) {
                 const uint32_t engram = il == 1 ? 0 : 1;
                 if (engram_prefetched) {
@@ -44346,7 +44376,11 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                         2u * DS4_ENGRAM_COLS, ds4_gpu_tensor_contents(g->batch.engram_rows));
                 }
             }
-            const double t_engram = profile ? now_sec() : 0;
+            const uint64_t ns_engram = want_layer_timing ? ds4_profile_now() : 0;
+            const double t_engram = (profile && !ns_engram) ? now_sec() : 0;
+            if (prof_rec && ds41_engram_layer(il) && ns_engram > ns_ready) {
+                ds4_profile_wait(ns_ready, ns_engram, "engram");
+            }
             double stage_start = stage_profile ? now_sec() : 0;
 #define DS41_STAGE(label) do { \
                 if (ok && stage_profile) { \
@@ -44455,21 +44489,43 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             if (ok && wide && il + 1u < DS4_N_LAYER) {
                 ok = ds41_carry_copy(g, off, count, true);
             }
-            const double t_encoded = profile ? now_sec() : 0;
+            const uint64_t ns_encoded = want_layer_timing ? ds4_profile_now() : 0;
+            const double t_encoded = (profile && !ns_encoded) ? now_sec() : 0;
             if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
             if (g->tp_world == 2 && ds4_gpu_tp_failed()) ok = false;
-            const double t_done = profile ? now_sec() : 0;
+            const uint64_t ns_done = want_layer_timing ? ds4_profile_now() : 0;
+            const double t_done = (profile && !ns_done) ? now_sec() : 0;
             if (ok && !encoder_only && off + count == total_count)
                 ok = ds41_prefill_seed(g, m, &w->layer[il], il, count);
             if (engram_prefetched && ds41_engram_layer(il) && off + count == total_count &&
                 !ds41_engram_prefetch_join(&engram_prefetch, !ok)) ok = false;
-            if (profile)
+            const uint64_t ns_seed = want_layer_timing ? ds4_profile_now() : 0;
+            if (prof_rec) {
+                const uint64_t map_ns = (off == first && ns_map > ns0) ? (ns_map - ns0) : 0;
+                const uint64_t engram_ns = ns_engram > ns_ready ? (ns_engram - ns_ready) : 0;
+                const uint64_t encode_ns = ns_encoded > ns_engram ? (ns_encoded - ns_engram) : 0;
+                const uint64_t drain_ns = ns_done > ns_encoded ? (ns_done - ns_encoded) : 0;
+                const uint64_t seed_ns = ns_seed > ns_done ? (ns_seed - ns_done) : 0;
+                ds4_profile_prefill_layer(il, start, count, g->encoder_resident ? 1 : 0,
+                                          off == first ? ns0 : ns_ready,
+                                          map_ns, engram_ns, encode_ns, drain_ns, seed_ns);
+            }
+            if (profile) {
+                const double map_ms = ns_seed ? (double)((off == first && ns_map > ns0) ? (ns_map - ns0) : 0) / 1e6
+                                              : (off == first ? t_map - t0 : 0) * 1000.0;
+                const double engram_ms = ns_seed ? (double)(ns_engram > ns_ready ? ns_engram - ns_ready : 0) / 1e6
+                                                 : (t_engram - t_ready) * 1000.0;
+                const double encode_ms = ns_seed ? (double)(ns_encoded > ns_engram ? ns_encoded - ns_engram : 0) / 1e6
+                                                 : (t_encoded - t_engram) * 1000.0;
+                const double drain_ms = ns_seed ? (double)(ns_done > ns_encoded ? ns_done - ns_encoded : 0) / 1e6
+                                                : (t_done - t_encoded) * 1000.0;
+                const double seed_ms = ns_seed ? (double)(ns_seed > ns_done ? ns_seed - ns_done : 0) / 1e6
+                                               : (now_sec() - t_done) * 1000.0;
                 fprintf(stderr, "ds4: V4.1 prefill layer=%u pos=%u rows=%u encoder_resident=%u "
                         "map=%.3f engram=%.3f encode=%.3f drain=%.3f seed=%.3f ms\n",
                         il, start, count, g->encoder_resident,
-                        (off == first ? t_map - t0 : 0) * 1000, (t_engram - t_ready) * 1000,
-                        (t_encoded - t_engram) * 1000, (t_done - t_encoded) * 1000,
-                        (now_sec() - t_done) * 1000);
+                        map_ms, engram_ms, encode_ms, drain_ms, seed_ms);
+            }
             if (!ok) fprintf(stderr, "ds4: V4.1 layer-major prefill failed at layer %u\n", il);
             if (ok && progress) {
                 const uint32_t after = (total_count * il + off + count) / DS4_N_LAYER;
@@ -44898,6 +44954,9 @@ struct ds4_engine {
     int power_percent;
     uint32_t prefill_chunk;
     uint32_t ssd_streaming_cache_experts;
+    uint32_t ssd_streaming_cache_decode_ext;
+    uint32_t ssd_streaming_cache_prefill_keep;
+    uint64_t ssd_streaming_expert_bytes;
     uint64_t ssd_streaming_cache_bytes;
     uint64_t ssd_streaming_prefill_headroom_bytes;
     uint64_t ssd_streaming_full_layer_bytes;
@@ -47036,8 +47095,11 @@ static bool sample_fast_top_p(
 
 #if defined(__APPLE__) && defined(__aarch64__)
     static int fast_sample_disabled = -1;
-    if (fast_sample_disabled < 0) {
+    static uint64_t fast_sample_gen = UINT64_MAX;
+    const uint64_t env_gen = ds4_env_generation();
+    if (fast_sample_disabled < 0 || fast_sample_gen != env_gen) {
         fast_sample_disabled = getenv("DS4_CPU_DISABLE_FAST_SAMPLE") != NULL ? 1 : 0;
+        fast_sample_gen = env_gen;
     }
     if (!fast_sample_disabled) {
         enum { SAMPLE_EXP_CHUNK = 1024 };
@@ -48898,8 +48960,11 @@ static bool glm_graph_indexed_decode_split_group8_available(
     const uint32_t needed_blocks =
         block_rows != 0u ? (n_selected + block_rows - 1u) / block_rows : 0u;
     static int disabled = -1;
-    if (disabled < 0) {
+    static uint64_t dsa_split_gen = UINT64_MAX;
+    const uint64_t env_gen = ds4_env_generation();
+    if (disabled < 0 || dsa_split_gen != env_gen) {
         disabled = getenv("DS4_METAL_DISABLE_GLM53_DSA_SPLIT") != NULL;
+        dsa_split_gen = env_gen;
     }
     if (g->quality || disabled) return false;
     return n_selected > 512u &&
@@ -76016,8 +76081,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
                                 extra);
                     }
                 }
-                ds4_gpu_set_streaming_expert_cache_decode_extension((uint32_t)
-                    (extension_bytes / expert_bytes));
+                e->ssd_streaming_expert_bytes = expert_bytes;
+                e->ssd_streaming_cache_decode_ext = (uint32_t)(extension_bytes / expert_bytes);
+                ds4_gpu_set_streaming_expert_cache_decode_extension(e->ssd_streaming_cache_decode_ext);
                 /* GiB of the extension a layer-major prefill leaves cached.
                  * The sweep's memory peak sits below decode's, so releasing
                  * everything returns more than the sweep uses. */
@@ -76027,8 +76093,10 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     char *end = NULL;
                     const unsigned long long gib = strtoull(keep, &end, 10);
                     if (end && *end == '\0' && gib <= 64ull) {
+                        e->ssd_streaming_cache_prefill_keep =
+                            (uint32_t)(((uint64_t)gib << 30) / expert_bytes);
                         ds4_gpu_set_streaming_expert_cache_decode_extension_prefill_keep(
-                            (uint32_t)(((uint64_t)gib << 30) / expert_bytes));
+                            e->ssd_streaming_cache_prefill_keep);
                     } else {
                         fprintf(stderr,
                                 "ds4: ignoring DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_PREFILL_KEEP_GIB=%s\n",
@@ -76533,6 +76601,28 @@ static int ds4_engine_open_internal(ds4_engine **out,
 
     if (!opt->inspect_only) {
         ds4_engine_print_startup_memory(e, opt->context_size);
+        if (ds4_profile_on()) {
+            uint64_t exp_bytes = e->ssd_streaming_expert_bytes;
+            if (!exp_bytes) (void)ds4_streaming_routed_expert_bytes(&e->weights, &exp_bytes);
+            ds4_profile_engine_meta meta = {
+                .model_path = e->model_path,
+                .model_name = ds4_engine_model_name(e),
+                .backend = ds4_backend_name(e->backend),
+                .model_bytes = e->model.file_size ? e->model.file_size : e->model.size,
+                .layers = DS4_N_LAYER,
+                .experts = DS4_N_EXPERT,
+                .experts_used = DS4_N_EXPERT_USED,
+                .expert_bytes = exp_bytes,
+                .ctx = opt->context_size,
+                .power_percent = e->power_percent,
+                .prefill_chunk = e->prefill_chunk,
+                .ssd_streaming = e->ssd_streaming ? 1 : 0,
+                .cache_experts = e->ssd_streaming_cache_experts,
+                .cache_decode_ext = e->ssd_streaming_cache_decode_ext,
+                .cache_prefill_keep = e->ssd_streaming_cache_prefill_keep,
+            };
+            ds4_profile_engine_info(&meta);
+        }
     }
     *out = e;
     return 0;
@@ -78309,11 +78399,13 @@ int ds4_session_v41_configure(ds4_session *s, const char *path,
     }
     memcpy(v->model_sha256, model_sha256, 32);
     v->site = site; v->alpha = alpha; v->capture_pos = capture_pos; v->capture_layers = capture_layers;
+    if (path) snprintf(v->path, sizeof(v->path), "%s", path);
     ds41_intervention *old = s->ds41_graph.intervention;
     s->ds41_graph.intervention = v;
     if (old) {
         ds4_gpu_tensor_free(old->directions); ds4_gpu_tensor_free(old->capture); free(old);
     }
+    if (v->path[0]) ds4_profile_steering_info(v->path, v->site, v->alpha, 0);
     return 0;
 #else
     (void)s; (void)path; (void)model_sha256; (void)site; (void)alpha; (void)capture_pos; (void)capture_layers;
@@ -78328,6 +78420,11 @@ int ds4_session_v41_writer_positive_only(ds4_session *s) {
         s->ds41_graph.intervention->site != DS41_SITE_WRITER ||
         !s->ds41_graph.intervention->directions) return 1;
     s->ds41_graph.intervention->writer_positive_only = true;
+    if (s->ds41_graph.intervention->path[0]) {
+        ds4_profile_steering_info(s->ds41_graph.intervention->path,
+                                  s->ds41_graph.intervention->site,
+                                  s->ds41_graph.intervention->alpha, 1);
+    }
     return 0;
 #else
     (void)s;

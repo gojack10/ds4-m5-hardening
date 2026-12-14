@@ -1,4 +1,6 @@
 #include "ds4.h"
+#include "ds4_bench_util.h"
+#include "ds4_profile.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -39,6 +41,12 @@ typedef struct {
     int warmup_tokens;
     int ctx;
     int repeats;
+    int power_percent;
+    bool ssd_streaming;
+    uint32_t ssd_streaming_cache_experts;
+    uint64_t ssd_streaming_cache_bytes;
+    const char *toggle_spec;
+    ds4_bench_v41_steering steering;
 } bench_config;
 
 typedef struct {
@@ -54,10 +62,17 @@ static void usage(FILE *fp, const char *argv0) {
             "  -m, --model PATH       GGUF path (default: ds4flash.gguf)\n"
             "  --prompt-file PATH     token source (default: ds4.c)\n"
             "  --candidate-env NAME   unset NAME for control, set it for candidate\n"
+            "  --toggle SPEC          comma list of NAME or NAME=CAND:CTRL (replaces --candidate-env)\n"
             "  --candidate-value TEXT candidate env value (default: 1)\n"
             "  --control-value TEXT   explicit control env value (default: unset)\n"
             "  --extra-env NAME=VALUE additional candidate-only setting; repeatable\n"
             "  --control-env NAME=VALUE control-only setting; repeatable\n"
+            "  --ssd-streaming        enable SSD streaming\n"
+            "  --ssd-streaming-cache-experts N|XGB  explicit expert cache count or GiB budget\n"
+            "  --power N              power percentage 1-100 (default: 100)\n"
+            "  --dir-steering-file PATH             V4.1 direction file\n"
+            "  --dir-steering-strength FLOAT        V4.1 steering strength\n"
+            "  --dir-steering-positive-only         V4.1 positive-only writer steering\n"
             "  --prefill-chunk N      tokens per chunk (default: 4096)\n"
             "  --prefix-tokens N      final prefill length (default: 8192)\n"
             "  --initial-tokens N     untimed live prefix before appending to that length\n"
@@ -107,6 +122,7 @@ static bench_config parse_options(int argc, char **argv) {
         .warmup_tokens = DEFAULT_WARMUP_TOKENS,
         .ctx = 0,
         .repeats = DEFAULT_REPEATS,
+        .power_percent = 100,
     };
 
     for (int i = 1; i < argc; i++) {
@@ -126,6 +142,34 @@ static bench_config parse_options(int argc, char **argv) {
             cfg.prefill_chunk = parse_int_arg(need_arg(&i, argc, argv, arg), arg, 1);
         } else if (!strcmp(arg, "--candidate-env")) {
             cfg.candidate_env = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--toggle")) {
+            cfg.toggle_spec = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--ssd-streaming")) {
+            cfg.ssd_streaming = true;
+        } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
+            if (!ds4_parse_streaming_cache_experts_arg(
+                    need_arg(&i, argc, argv, arg),
+                    &cfg.ssd_streaming_cache_experts,
+                    &cfg.ssd_streaming_cache_bytes)) {
+                fprintf(stderr, "%s: invalid --ssd-streaming-cache-experts\n", BENCH_NAME);
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--power")) {
+            cfg.power_percent = parse_int_arg(need_arg(&i, argc, argv, arg), arg, 1);
+            if (cfg.power_percent > 100) cfg.power_percent = 100;
+        } else if (!strcmp(arg, "--dir-steering-file")) {
+            cfg.steering.file = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--dir-steering-strength")) {
+            char *end = NULL;
+            const char *s = need_arg(&i, argc, argv, arg);
+            cfg.steering.strength = strtof(s, &end);
+            if (!s[0] || !end || *end) {
+                fprintf(stderr, "%s: invalid --dir-steering-strength: %s\n", BENCH_NAME, s);
+                exit(2);
+            }
+            cfg.steering.strength_set = true;
+        } else if (!strcmp(arg, "--dir-steering-positive-only")) {
+            cfg.steering.positive_only = true;
         } else if (!strcmp(arg, "--extra-env") || !strcmp(arg, "--control-env")) {
             const char *spec = need_arg(&i, argc, argv, arg);
             const char **list = arg[2] == 'e' ? cfg.extra_env : cfg.control_env;
@@ -161,9 +205,9 @@ static bench_config parse_options(int argc, char **argv) {
         }
     }
 
-    if (!cfg.candidate_env || cfg.candidate_env[0] == '\0' ||
-        strchr(cfg.candidate_env, '=') != NULL) {
-        fprintf(stderr, "%s: --candidate-env requires a valid name\n", BENCH_NAME);
+    if (!cfg.toggle_spec && (!cfg.candidate_env || cfg.candidate_env[0] == '\0' ||
+        strchr(cfg.candidate_env, '=') != NULL)) {
+        fprintf(stderr, "%s: specify --toggle SPEC or --candidate-env NAME\n", BENCH_NAME);
         exit(2);
     }
     if (cfg.initial_tokens >= cfg.prefix_tokens) {
@@ -257,15 +301,20 @@ static int select_variant(const bench_config *cfg, int variant) {
      * unset, candidate settings applied. */
     int env_rc = apply_env_list(cfg->control_env, cfg->n_control, variant == 0);
     env_rc |= apply_env_list(cfg->extra_env, cfg->n_extra, variant != 0);
-    env_rc |= variant == 0
-            ? (cfg->control_value ? setenv(cfg->candidate_env, cfg->control_value, 1) : unsetenv(cfg->candidate_env))
-            : setenv(cfg->candidate_env, cfg->candidate_value, 1);
+    if (cfg->toggle_spec) {
+        env_rc |= ds4_bench_apply_env_spec(cfg->toggle_spec, variant != 0) != 0;
+    } else if (cfg->candidate_env) {
+        env_rc |= variant == 0
+                ? (cfg->control_value ? setenv(cfg->candidate_env, cfg->control_value, 1) : unsetenv(cfg->candidate_env))
+                : setenv(cfg->candidate_env, cfg->candidate_value, 1);
+        ds4_env_bump_generation();
+    }
     if (env_rc != 0) {
         fprintf(stderr,
                 "%s: failed to select %s with %s: %s\n",
                 BENCH_NAME,
                 variant == 0 ? "control" : "candidate",
-                cfg->candidate_env,
+                cfg->toggle_spec ? cfg->toggle_spec : (cfg->candidate_env ? cfg->candidate_env : "(none)"),
                 strerror(errno));
         return 1;
     }
@@ -338,6 +387,7 @@ static int compare_logits(
 static int warm_variant(
         ds4_engine         *engine,
         const bench_config *cfg,
+        const ds4_bench_v41_steering *steering,
         const ds4_tokens   *all_tokens,
         int                 variant,
         char               *err,
@@ -349,11 +399,13 @@ static int warm_variant(
         .cap = cfg->warmup_tokens,
     };
     if (select_variant(cfg, variant) != 0) return 1;
-    if (ds4_session_create(&session, engine, cfg->ctx) != 0) {
+    if (ds4_session_create(&session, engine, cfg->ctx) != 0 ||
+        ds4_bench_v41_steering_apply(steering, session, BENCH_NAME) != 0) {
         fprintf(stderr,
                 "%s: failed to create %s warmup session\n",
                 BENCH_NAME,
                 variant == 0 ? "control" : "candidate");
+        if (session) ds4_session_free(session);
         return 1;
     }
     if (cfg->display_progress)
@@ -389,7 +441,10 @@ int main(int argc, char **argv) {
         .backend = DS4_BACKEND_METAL,
         .context_size = cfg.ctx,
         .prefill_chunk = (uint32_t)cfg.prefill_chunk,
-        .power_percent = 100,
+        .power_percent = cfg.power_percent,
+        .ssd_streaming = cfg.ssd_streaming,
+        .ssd_streaming_cache_experts = cfg.ssd_streaming_cache_experts,
+        .ssd_streaming_cache_bytes = cfg.ssd_streaming_cache_bytes,
         .warm_weights = true,
     };
     ds4_engine *engine = NULL;
@@ -428,9 +483,12 @@ int main(int argc, char **argv) {
         goto done;
     }
 
+    ds4_bench_v41_steering steering = cfg.steering;
+    if (ds4_bench_v41_steering_prepare(&steering, engine, BENCH_NAME) != 0) goto done;
+
     fprintf(stderr,
             "%s: model=%s prompt=%s prefix=%d initial=%d warmup=%d ctx=%d repeats=%d "
-            "candidate_env=%s candidate_value=%s control_value=%s prefill_chunk=%d\n",
+            "toggle=%s candidate_env=%s candidate_value=%s control_value=%s prefill_chunk=%d ssd_streaming=%d\n",
             BENCH_NAME,
             cfg.model_path,
             cfg.prompt_path,
@@ -439,15 +497,17 @@ int main(int argc, char **argv) {
             cfg.warmup_tokens,
             cfg.ctx,
             cfg.repeats,
-            cfg.candidate_env,
+            cfg.toggle_spec ? cfg.toggle_spec : "<none>",
+            cfg.candidate_env ? cfg.candidate_env : "<none>",
             cfg.candidate_value,
             cfg.control_value ? cfg.control_value : "<unset>",
-            cfg.prefill_chunk);
+            cfg.prefill_chunk,
+            cfg.ssd_streaming ? 1 : 0);
 
     for (int variant = 0; variant < VARIANT_COUNT; variant++) {
         err[0] = '\0';
         if (warm_variant(
-                engine, &cfg, &tokens, variant, err, sizeof(err)) != 0) {
+                engine, &cfg, &steering, &tokens, variant, err, sizeof(err)) != 0) {
             goto done;
         }
     }
@@ -478,8 +538,10 @@ int main(int argc, char **argv) {
         for (int repeat = -1; repeat < cfg.repeats; repeat++) {
             const bool timed = repeat >= 0;
             ds4_session *session = NULL;
-            if (select_variant(&cfg, 0) != 0 || ds4_session_create(&session, engine, cfg.ctx) != 0) {
+            if (select_variant(&cfg, 0) != 0 || ds4_session_create(&session, engine, cfg.ctx) != 0 ||
+                ds4_bench_v41_steering_apply(&steering, session, BENCH_NAME) != 0) {
                 fprintf(stderr, "%s: failed to create interleaved session %d\n", BENCH_NAME, repeat + 1);
+                if (session) ds4_session_free(session);
                 goto done;
             }
             if (cfg.display_progress)
@@ -495,9 +557,16 @@ int main(int argc, char **argv) {
                 ds4_tokens part = { .v = tokens.v, .len = cfg.initial_tokens + (c + 1) * chunk,
                                     .cap = cfg.initial_tokens + (c + 1) * chunk };
                 if (select_variant(&cfg, variant) != 0) { ds4_session_free(session); goto done; }
+                char req_id[64];
+                if (timed) {
+                    snprintf(req_id, sizeof(req_id), "prefill-r%d-c%d-%s",
+                             repeat + 1, c + 1, variant == 0 ? "control" : "candidate");
+                    ds4_profile_request_begin(req_id);
+                }
                 const double t0 = now_sec();
                 const int sync_rc = ds4_session_sync(session, &part, err, sizeof(err));
                 const double seconds = now_sec() - t0;
+                if (timed) ds4_profile_request_end();
                 if (sync_rc != 0 || ds4_session_pos(session) != part.len) {
                     fprintf(stderr, "%s: interleaved chunk %d failed: %s\n", BENCH_NAME, c + 1, err[0] ? err : "position");
                     ds4_session_free(session);
@@ -540,7 +609,8 @@ int main(int argc, char **argv) {
             const int variant = order[slot];
             ds4_session *session = NULL;
             if (select_variant(&cfg, variant) != 0 ||
-                ds4_session_create(&session, engine, cfg.ctx) != 0) {
+                ds4_session_create(&session, engine, cfg.ctx) != 0 ||
+                ds4_bench_v41_steering_apply(&steering, session, BENCH_NAME) != 0) {
                 fprintf(stderr,
                         "%s: failed to create run %zu %s session\n",
                         BENCH_NAME,
@@ -558,10 +628,15 @@ int main(int argc, char **argv) {
                 ds4_session_free(session);
                 goto done;
             }
+            char req_id[64];
+            snprintf(req_id, sizeof(req_id), "prefill-run%zu-%s",
+                     run + 1, variant == 0 ? "control" : "candidate");
+            ds4_profile_request_begin(req_id);
             const double t0 = now_sec();
             const int sync_rc =
                 ds4_session_sync(session, &prefix, err, sizeof(err));
             const double seconds = now_sec() - t0;
+            ds4_profile_request_end();
             if (sync_rc != 0) {
                 fprintf(stderr,
                         "%s: run %zu %s prefill failed: %s\n",

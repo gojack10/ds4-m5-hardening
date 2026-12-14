@@ -189,10 +189,25 @@ static DS4TimelineBatch *g_timeline_batch;
 static uint64_t g_timeline_seq;
 static NSMutableDictionary<NSNumber *, NSString *> *g_timeline_pso_names;
 static id<MTLCounterSet> g_timeline_counter_set;
-static BOOL g_timeline_encoder_hooked;
+static NSMutableSet<Class> *g_timeline_hooked_encoder_classes;
+static dispatch_group_t g_timeline_group;
+
+static void ds4_gpu_timeline_atexit(void) {
+    if (g_timeline_group) {
+        dispatch_group_wait(g_timeline_group,
+                            dispatch_time(DISPATCH_TIME_NOW, 2ll * NSEC_PER_SEC));
+    }
+    pthread_mutex_lock(&g_timeline_mutex);
+    if (g_timeline_file) fflush(g_timeline_file);
+    pthread_mutex_unlock(&g_timeline_mutex);
+}
+
+void ds4_gpu_timeline_set_enabled(int on) {
+    g_timeline_enabled = (on && g_timeline_counter_set != nil) ? YES : NO;
+}
 
 static void ds4_gpu_timeline_note_pso_name(id pso, NSString *name) {
-    if (!g_timeline_enabled || !pso || !name) return;
+    if (!g_timeline_file || !pso || !name) return;
     pthread_mutex_lock(&g_timeline_mutex);
     if (!g_timeline_pso_names) g_timeline_pso_names = [NSMutableDictionary dictionary];
     g_timeline_pso_names[@((uintptr_t)pso)] = name;
@@ -315,7 +330,10 @@ static void ds4_gpu_timeline_probe(id<MTLDevice> device) {
         g_timeline_file = NULL;
         return;
     }
-    g_timeline_enabled = YES;
+    const char *defer = getenv("DS4_METAL_ENCODER_TIMELINE_DEFER");
+    g_timeline_enabled = (defer && defer[0] && strcmp(defer, "0") != 0) ? NO : YES;
+    g_timeline_group = dispatch_group_create();
+    atexit(ds4_gpu_timeline_atexit);
     Class dev_cls = object_getClass(device);
     ds4_gpu_timeline_swizzle(dev_cls,
         @selector(newComputePipelineStateWithFunction:error:),
@@ -332,9 +350,16 @@ static void ds4_gpu_timeline_probe(id<MTLDevice> device) {
 }
 
 static void ds4_gpu_timeline_hook_encoder(id<MTLComputeCommandEncoder> enc) {
-    if (g_timeline_encoder_hooked || !enc) return;
-    g_timeline_encoder_hooked = YES;
+    if (!enc) return;
     Class cls = object_getClass(enc);
+    pthread_mutex_lock(&g_timeline_mutex);
+    if (!g_timeline_hooked_encoder_classes) {
+        g_timeline_hooked_encoder_classes = [NSMutableSet set];
+    }
+    const BOOL already = [g_timeline_hooked_encoder_classes containsObject:cls];
+    if (!already) [g_timeline_hooked_encoder_classes addObject:cls];
+    pthread_mutex_unlock(&g_timeline_mutex);
+    if (already) return;
     ds4_gpu_timeline_swizzle(cls, @selector(setComputePipelineState:),
                              @selector(ds4_tl_setComputePipelineState:));
     ds4_gpu_timeline_swizzle(cls, @selector(dispatchThreadgroups:threadsPerThreadgroup:),
@@ -386,8 +411,10 @@ static void ds4_gpu_timeline_attach(id<MTLCommandBuffer> cb) {
     b->count = 0;
     b->seq = ++g_timeline_seq;
     g_timeline_batch = b;
+    if (g_timeline_group) dispatch_group_enter(g_timeline_group);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         ds4_gpu_timeline_resolve(b, done);
+        if (g_timeline_group) dispatch_group_leave(g_timeline_group);
     }];
 }
 
@@ -532,8 +559,11 @@ uint64_t ds4_gpu_test_kernel_runs(const char *name) {
 }
 static int g_v41_off_read;
 static uint32_t g_v41_off;
+static uint64_t g_v41_off_gen = UINT64_MAX;
 uint32_t ds4_gpu_v41_off(void) {
-    if (!g_v41_off_read) {
+    const uint64_t gen = ds4_env_generation();
+    if (!g_v41_off_read || g_v41_off_gen != gen) {
+        g_v41_off = 0;
         static const char *names[] = {   /* in bit order */
             "DS4_METAL_DISABLE_V41_DEFERRED_HC",
             "DS4_METAL_DISABLE_V41_LITERAL_SHAPES",
@@ -549,12 +579,14 @@ uint32_t ds4_gpu_v41_off(void) {
             if (v && v[0] && strcmp(v, "0") != 0) g_v41_off |= 1u << i;
         }
         g_v41_off_read = 1;
+        g_v41_off_gen = gen;
     }
     return g_v41_off;
 }
 void ds4_gpu_test_set_v41_off(uint32_t off) {
     g_v41_off = off;
     g_v41_off_read = 1;
+    g_v41_off_gen = ds4_env_generation();
 }
 static inline int ds4_gpu_v41_on(uint32_t path) { return (ds4_gpu_v41_off() & path) == 0; }
 static id<MTLComputePipelineState> g_hc_expand_pipeline;
@@ -35228,12 +35260,15 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
         (args->ne00 % 256) == 0 && !g_quality_mode) {
         static int fast_iq2_mode = -1;
         static int fast_iq2_nsg = -1;
-        if (fast_iq2_mode < 0) {
+        static uint64_t fast_iq2_gen = UINT64_MAX;
+        const uint64_t env_gen = ds4_env_generation();
+        if (fast_iq2_mode < 0 || fast_iq2_gen != env_gen) {
             const char *e = getenv("DS4_METAL_IQ2_FAST_MODE");
             fast_iq2_mode = (e && *e) ? atoi(e) : 0;
             const char *en = getenv("DS4_METAL_IQ2_FAST_NSG");
             fast_iq2_nsg = (en && *en) ? atoi(en) : (fast_iq2_mode == 2 ? 4 : 2);
             if (fast_iq2_nsg != 2 && fast_iq2_nsg != 4) fast_iq2_nsg = 4;
+            fast_iq2_gen = env_gen;
         }
         if (fast_iq2_mode == 1 || fast_iq2_mode == 2) {
             const char *fn_name = fast_iq2_mode == 2
@@ -35320,12 +35355,15 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(
         exec_nr0 == 4u && (args->ne00 / 256) >= 4 && !g_quality_mode) {
         static int fast_q2k_mode = -1;
         static int fast_q2k_nsg = -1;
-        if (fast_q2k_mode < 0) {
+        static uint64_t fast_q2k_gen = UINT64_MAX;
+        const uint64_t env_gen = ds4_env_generation();
+        if (fast_q2k_mode < 0 || fast_q2k_gen != env_gen) {
             const char *e = getenv("DS4_METAL_Q2K_FAST_MODE");
             fast_q2k_mode = (e && *e) ? atoi(e) : 0;
             const char *en = getenv("DS4_METAL_Q2K_FAST_NSG");
             fast_q2k_nsg = (en && *en) ? atoi(en) : 4;
             if (fast_q2k_nsg != 2 && fast_q2k_nsg != 4) fast_q2k_nsg = 4;
+            fast_q2k_gen = env_gen;
         }
         if (fast_q2k_mode == 1 || fast_q2k_mode == 2) {
             const char *fn_name = fast_q2k_mode == 2
@@ -43215,8 +43253,11 @@ static bool ds4_gpu_mxfp4_moe_decode_nsg1_enabled(uint32_t n_tokens) {
  * through the stop-and-load path, which writes every output of the kernels. */
 static int ds4_gpu_stream_expert_runahead_requested(void) {
     static int disabled = -1;
-    if (disabled < 0) {
+    static uint64_t gen = UINT64_MAX;
+    const uint64_t env_gen = ds4_env_generation();
+    if (disabled < 0 || gen != env_gen) {
         disabled = getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_RUNAHEAD") != NULL;
+        gen = env_gen;
     }
     return g_ssd_streaming_mode && !disabled;
 }

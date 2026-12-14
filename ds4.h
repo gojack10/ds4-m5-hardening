@@ -738,4 +738,10 @@ int ds4_session_load_layer_payload(ds4_session *s, FILE *fp,
                                    uint32_t layer_start, uint32_t layer_end,
                                    char *err, size_t errlen);
 
+uint64_t ds4_env_generation(void);
+void ds4_env_bump_generation(void);
+#ifdef __APPLE__
+void ds4_gpu_timeline_set_enabled(int on);
+#endif
+
 #endif

@@ -1,7 +1,10 @@
 #include "ds4.h"
+#include "ds4_bench_util.h"
+#include "ds4_profile.h"
 
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,8 +36,13 @@ typedef struct {
     int ctx;
     int warmup;
     int measured;
+    int power_percent;
+    uint32_t ssd_streaming_cache_experts;
+    uint64_t ssd_streaming_cache_bytes;
     bool include_selection;
     bool ssd_streaming;
+    bool same_variant;
+    ds4_bench_v41_steering steering;
     decode_schedule control;
     decode_schedule candidate;
 } bench_config;
@@ -49,13 +57,20 @@ static void usage(FILE *fp, const char *argv0) {
             "  --ctx N                session allocation (default: 4096)\n"
             "  --warmup N             untimed steps per variant (default: 16)\n"
             "  --tokens N             measured steps per variant (default: 512)\n"
+            "  --power N              power percentage 1-100 (default: 100)\n"
             "  --control-first N      control first split (default: 2)\n"
             "  --control-second N     control second split (default: 32)\n"
-            "  --candidate-first N    candidate first split (default: 1; control with --candidate-env)\n"
-            "  --candidate-second N   candidate second split (default: 32; control with --candidate-env)\n"
-            "  --candidate-env NAME   unset NAME for control, set NAME=1 for candidate\n"
+            "  --candidate-first N    candidate first split (default: 1; control with --candidate-env/--same-variant)\n"
+            "  --candidate-second N   candidate second split (default: 32; control with --candidate-env/--same-variant)\n"
+            "  --candidate-env SPEC   comma list of NAME (unset for control, 1 for candidate)\n"
+            "                         or NAME=CAND:CTRL (empty value unsets)\n"
+            "  --same-variant         run both sessions on the exact same schedule/env (determinism check)\n"
             "  --include-selection    include one non-EOS argmax in each timed step\n"
-            "  --ssd-streaming        enable SSD streaming with the automatic expert cache\n",
+            "  --ssd-streaming        enable SSD streaming\n"
+            "  --ssd-streaming-cache-experts N|XGB  explicit expert cache count or GiB budget\n"
+            "  --dir-steering-file PATH             V4.1 direction file\n"
+            "  --dir-steering-strength FLOAT        V4.1 steering strength\n"
+            "  --dir-steering-positive-only         V4.1 positive-only writer steering\n",
             argv0);
 }
 
@@ -93,6 +108,7 @@ static bench_config parse_options(int argc, char **argv) {
         .ctx = DEFAULT_CTX,
         .warmup = DEFAULT_WARMUP,
         .measured = DEFAULT_MEASURED,
+        .power_percent = 100,
         .include_selection = false,
         .control = {.first = 2, .second = 32},
         .candidate = {.first = 1, .second = 32},
@@ -113,6 +129,32 @@ static bench_config parse_options(int argc, char **argv) {
             cfg.candidate_env = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--ssd-streaming")) {
             cfg.ssd_streaming = true;
+        } else if (!strcmp(arg, "--ssd-streaming-cache-experts")) {
+            if (!ds4_parse_streaming_cache_experts_arg(
+                    need_arg(&i, argc, argv, arg),
+                    &cfg.ssd_streaming_cache_experts,
+                    &cfg.ssd_streaming_cache_bytes)) {
+                fprintf(stderr, "metal-decode-schedule-bench: invalid --ssd-streaming-cache-experts\n");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--power")) {
+            cfg.power_percent = parse_int_arg(need_arg(&i, argc, argv, arg), arg, 1);
+            if (cfg.power_percent > 100) cfg.power_percent = 100;
+        } else if (!strcmp(arg, "--same-variant")) {
+            cfg.same_variant = true;
+        } else if (!strcmp(arg, "--dir-steering-file")) {
+            cfg.steering.file = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--dir-steering-strength")) {
+            char *end = NULL;
+            const char *s = need_arg(&i, argc, argv, arg);
+            cfg.steering.strength = strtof(s, &end);
+            if (!s[0] || !end || *end) {
+                fprintf(stderr, "metal-decode-schedule-bench: invalid --dir-steering-strength: %s\n", s);
+                exit(2);
+            }
+            cfg.steering.strength_set = true;
+        } else if (!strcmp(arg, "--dir-steering-positive-only")) {
+            cfg.steering.positive_only = true;
         } else if (!strcmp(arg, "--include-selection")) {
             cfg.include_selection = true;
         } else if (!strcmp(arg, "--prefix-tokens")) {
@@ -154,7 +196,7 @@ static bench_config parse_options(int argc, char **argv) {
      * Explicit candidate split arguments can still combine a feature and
      * schedule experiment when desired.
      */
-    if (cfg.candidate_env) {
+    if (cfg.candidate_env || cfg.same_variant) {
         if (!candidate_first_explicit) {
             cfg.candidate.first = cfg.control.first;
         }
@@ -251,9 +293,7 @@ static int select_variant(const bench_config *cfg, int variant) {
         return 1;
     }
     if (cfg->candidate_env &&
-        (variant == 0
-             ? unsetenv(cfg->candidate_env)
-             : setenv(cfg->candidate_env, "1", 1)) != 0) {
+        ds4_bench_apply_env_spec(cfg->candidate_env, variant != 0) != 0) {
         fprintf(stderr,
                 "metal-decode-schedule-bench: failed to select candidate "
                 "environment %s for %s: %s\n",
@@ -281,6 +321,9 @@ static int normalize_output_experiment_env(void) {
     }
     return 0;
 }
+
+static size_t g_mismatch_rows, g_mismatch_tokens, g_mismatch_selected;
+static double g_overall_max_abs_diff = 0.0;
 
 static int compare_frontier(
         ds4_session *session0,
@@ -333,6 +376,14 @@ static int compare_frontier(
                 vocab,
                 top0,
                 top1);
+        float max_abs = 0.0f;
+        for (int i = 0; i < vocab; i++) {
+            const float d = fabsf(logits0[i] - logits1[i]);
+            if (d > max_abs) max_abs = d;
+        }
+        if ((double)max_abs > g_overall_max_abs_diff) g_overall_max_abs_diff = (double)max_abs;
+        fprintf(stderr, "metal-decode-schedule-bench: max_abs_diff=%g at frontier %zu\n",
+                (double)max_abs, frontier);
         if (first != SIZE_MAX) {
             fprintf(stderr,
                     "metal-decode-schedule-bench: first mismatch id=%zu "
@@ -343,7 +394,8 @@ static int compare_frontier(
                     logits1[first],
                     (unsigned)float_bits(logits1[first]));
         }
-        return 1;
+        g_mismatch_rows++;
+        if (!getenv("DS4_BENCH_KEEP_GOING")) return 1;
     }
 
     const int token0 = ds4_session_argmax_excluding(session0, eos);
@@ -355,7 +407,8 @@ static int compare_frontier(
                 frontier,
                 token0,
                 token1);
-        return 1;
+        g_mismatch_tokens++;
+        if (!getenv("DS4_BENCH_KEEP_GOING") || token0 < 0) return 1;
     }
     if (token_out) *token_out = token0;
     return 0;
@@ -375,12 +428,14 @@ int main(int argc, char **argv) {
         .model_path = cfg.model_path,
         .backend = DS4_BACKEND_METAL,
         .context_size = cfg.ctx,
-        .power_percent = 100,
+        .power_percent = cfg.power_percent,
         .ssd_streaming = cfg.ssd_streaming,
+        .ssd_streaming_cache_experts = cfg.ssd_streaming_cache_experts,
+        .ssd_streaming_cache_bytes = cfg.ssd_streaming_cache_bytes,
         .warm_weights = true,
     };
     ds4_engine *engine = NULL;
-    ds4_session *sessions[VARIANT_COUNT] = {0};
+    ds4_session *sessions[VARIANT_COUNT] = {0}, *primer = NULL;
     ds4_tokens tokens = {0};
     float *logits[VARIANT_COUNT] = {0};
     char err[256] = {0};
@@ -418,6 +473,11 @@ int main(int argc, char **argv) {
     }
     const int vocab = ds4_engine_vocab_size(engine);
 
+    ds4_bench_v41_steering steering = cfg.steering;
+    if (ds4_bench_v41_steering_prepare(&steering, engine, "metal-decode-schedule-bench") != 0) {
+        goto done;
+    }
+
     ds4_tokens prefix = {
         .v = tokens.v,
         .len = cfg.prefix_tokens,
@@ -425,6 +485,7 @@ int main(int argc, char **argv) {
     };
     for (int i = 0; i < VARIANT_COUNT; i++) {
         if (ds4_session_create(&sessions[i], engine, cfg.ctx) != 0 ||
+            ds4_bench_v41_steering_apply(&steering, sessions[i], "metal-decode-schedule-bench") != 0 ||
             ds4_session_sync(sessions[i], &prefix, err, sizeof(err)) != 0) {
             fprintf(stderr,
                     "metal-decode-schedule-bench: session %d prefill failed: %s\n",
@@ -438,6 +499,13 @@ int main(int argc, char **argv) {
                     "metal-decode-schedule-bench: logit buffer allocation failed\n");
             goto done;
         }
+    }
+    if (getenv("DS4_BENCH_PRIME") &&
+        (ds4_session_create(&primer, engine, cfg.ctx) != 0 ||
+         ds4_bench_v41_steering_apply(&steering, primer, "metal-decode-schedule-bench") != 0 ||
+         ds4_session_sync(primer, &prefix, err, sizeof(err)) != 0)) {
+        fprintf(stderr, "metal-decode-schedule-bench: primer session failed: %s\n", err);
+        goto done;
     }
 
     fprintf(stderr,
@@ -480,6 +548,10 @@ int main(int argc, char **argv) {
          * session 1. Odd steps reverse that pairing and candidate order.
          * This alternates both candidate order and candidate/session pairing.
          */
+        if (primer && ds4_session_eval(primer, token, err, sizeof(err)) != 0) {
+            fprintf(stderr, "metal-decode-schedule-bench: primer decode failed: %s\n", err);
+            goto done;
+        }
         for (int order = 0; order < VARIANT_COUNT; order++) {
             const int session_i = order;
             const int variant_i = (order + step) & 1;
@@ -520,6 +592,9 @@ int main(int argc, char **argv) {
             }
             const double t1 = now_sec();
             if (step >= cfg.warmup) {
+                if (getenv("DS4_BENCH_STEPS")) {
+                    printf("step %d %d %d %.6f\n", step, order, variant_i, (t1 - t0) * 1e3);
+                }
                 elapsed[variant_i] += t1 - t0;
                 measured_tokens[variant_i]++;
             }
@@ -532,7 +607,8 @@ int main(int argc, char **argv) {
                         step,
                         selected[0],
                         selected[1]);
-                goto done;
+                g_mismatch_selected++;
+                if (!getenv("DS4_BENCH_KEEP_GOING")) goto done;
             }
             exact_selected_ids++;
         }
@@ -573,6 +649,11 @@ int main(int argc, char **argv) {
            exact_floats,
            exact_selected_ids,
            vocab);
+    printf("mismatch_rows=%zu mismatch_tokens=%zu mismatch_selected=%zu max_abs_diff=%g\n",
+           g_mismatch_rows,
+           g_mismatch_tokens,
+           g_mismatch_selected,
+           g_overall_max_abs_diff);
     rc = 0;
 
 done:
@@ -581,6 +662,7 @@ done:
         free(logits[i]);
         if (sessions[i]) ds4_session_free(sessions[i]);
     }
+    if (primer) ds4_session_free(primer);
     ds4_tokens_free(&tokens);
     if (engine) ds4_engine_close(engine);
     return rc;

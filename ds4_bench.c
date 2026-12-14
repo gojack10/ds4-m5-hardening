@@ -1,7 +1,9 @@
 #include "ds4.h"
+#include "ds4_bench_util.h"
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
 #include "ds4_help.h"
+#include "ds4_profile.h"
 #include "ds4_tp.h"
 
 /* Purpose-built throughput benchmark.
@@ -73,6 +75,7 @@ typedef struct {
     bool dspark;
     bool dspark_confidence_threshold_set;
     float dspark_confidence_threshold;
+    ds4_bench_v41_steering steering;
 } bench_config;
 
 static double bench_now_sec(void) {
@@ -375,6 +378,13 @@ static bench_config parse_options(int argc, char **argv) {
             c.show_output = true;
         } else if (!strcmp(arg, "--teacher-forced-decode")) {
             c.teacher_forced_decode = true;
+        } else if (!strcmp(arg, "--dir-steering-file")) {
+            c.steering.file = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--dir-steering-strength")) {
+            c.steering.strength = (float)parse_double_arg(need_arg(&i, argc, argv, arg), arg);
+            c.steering.strength_set = true;
+        } else if (!strcmp(arg, "--dir-steering-positive-only")) {
+            c.steering.positive_only = true;
         } else {
             fprintf(stderr, "ds4-bench: unknown option: %s\n", arg);
             usage(stderr, NULL);
@@ -751,9 +761,21 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (ds4_bench_v41_steering_prepare(&cfg.steering, engine, "ds4-bench") != 0) {
+        ds4_tokens_free(&prompt);
+        close_engine(engine, tp_leader);
+        return 1;
+    }
+
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg.ctx_alloc) != 0) {
         fprintf(stderr, "ds4-bench: failed to create session\n");
+        ds4_tokens_free(&prompt);
+        close_engine(engine, tp_leader);
+        return 1;
+    }
+    if (ds4_bench_v41_steering_apply(&cfg.steering, session, "ds4-bench") != 0) {
+        ds4_session_free(session);
         ds4_tokens_free(&prompt);
         close_engine(engine, tp_leader);
         return 1;
@@ -800,6 +822,18 @@ int main(int argc, char **argv) {
                 "ds4-bench: DSpark enabled with draft width %d; frontier restoration uses session snapshots\n",
                 ds4_engine_mtp_draft_tokens(engine));
     }
+    const char *tl_env = getenv("DS4_METAL_ENCODER_TIMELINE");
+    const char *tl_phase = getenv("DS4_BENCH_TIMELINE_PHASE");
+    if (!tl_phase || !tl_phase[0]) tl_phase = cfg.gen_tokens > 0 ? "decode" : "prefill";
+    const int tl_start = getenv("DS4_BENCH_TIMELINE_START")
+        ? atoi(getenv("DS4_BENCH_TIMELINE_START"))
+        : (cfg.gen_tokens > 4 ? 4 : 0);
+    const int tl_count = getenv("DS4_BENCH_TIMELINE_COUNT")
+        ? atoi(getenv("DS4_BENCH_TIMELINE_COUNT"))
+        : 0;
+#ifdef __APPLE__
+    if (tl_env && tl_env[0]) ds4_gpu_timeline_set_enabled(0);
+#endif
     ds4_session_snapshot snap = {0};
     const uint64_t snapshot_max_bytes = bench_snapshot_max_bytes();
     bool warned_large_snapshot = false;
@@ -813,6 +847,15 @@ int main(int argc, char **argv) {
             .len = frontier,
             .cap = frontier,
         };
+        char req_id[64];
+        snprintf(req_id, sizeof(req_id), "bench-ctx%d", frontier);
+        ds4_profile_request_begin(req_id);
+#ifdef __APPLE__
+        if (tl_env && tl_env[0] &&
+            (!strcmp(tl_phase, "prefill") || !strcmp(tl_phase, "all"))) {
+            ds4_gpu_timeline_set_enabled(1);
+        }
+#endif
 
         const double prefill_t0 = bench_now_sec();
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
@@ -826,7 +869,13 @@ int main(int argc, char **argv) {
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
         if (cuda_profile_prefill) (void)cudaProfilerStop();
 #endif
+#ifdef __APPLE__
+        if (tl_env && tl_env[0] && !strcmp(tl_phase, "prefill")) {
+            ds4_gpu_timeline_set_enabled(0);
+        }
+#endif
         if (prefill_rc != 0) {
+            ds4_profile_request_end();
             fprintf(stderr, "ds4-bench: prefill to %d failed: %s\n", frontier, err);
             rc = 1;
             break;
@@ -839,6 +888,7 @@ int main(int argc, char **argv) {
         const int prefill_tokens = frontier - previous;
 
         if (write_frontier_logits_json(&cfg, engine, session, frontier, previous) != 0) {
+            ds4_profile_request_end();
             rc = 1;
             break;
         }
@@ -862,6 +912,7 @@ int main(int argc, char **argv) {
                 }
             } else if (payload_bytes > 0) {
                 if (ds4_session_save_snapshot(session, &snap, err, sizeof(err)) != 0) {
+                    ds4_profile_request_end();
                     fprintf(stderr, "ds4-bench: snapshot at %d failed: %s\n", frontier, err);
                     rc = 1;
                     break;
@@ -894,6 +945,11 @@ int main(int argc, char **argv) {
             cuda_profile_start = -1;
             cuda_profile_tokens = 0;
         }
+        const char *toggle = getenv("DS4_BENCH_TOGGLE");
+        const int phase = getenv("DS4_BENCH_PHASE") ? atoi(getenv("DS4_BENCH_PHASE")) : 0;
+        const int span = getenv("DS4_BENCH_SPAN") && atoi(getenv("DS4_BENCH_SPAN")) > 0
+            ? atoi(getenv("DS4_BENCH_SPAN")) : 1;
+        const bool want_steps = getenv("DS4_BENCH_STEPS") != NULL;
         bool generation_stop = false;
         while (gen_done < cfg.gen_tokens && !generation_stop) {
             if (ds4_session_pos(session) + 1 >= ds4_session_ctx(session)) {
@@ -909,6 +965,20 @@ int main(int argc, char **argv) {
                 rc = 1;
                 break;
             }
+#ifdef __APPLE__
+            if (tl_env && tl_env[0] &&
+                (!strcmp(tl_phase, "decode") || !strcmp(tl_phase, "all"))) {
+                if (gen_done == tl_start) ds4_gpu_timeline_set_enabled(1);
+                else if (tl_count > 0 && gen_done == tl_start + tl_count) ds4_gpu_timeline_set_enabled(0);
+            }
+#endif
+            const int variant = ((gen_done / span) + phase) & 1;
+            if (toggle && ds4_bench_apply_env_spec(toggle, variant) != 0) {
+                fprintf(stderr, "ds4-bench: bad DS4_BENCH_TOGGLE %s\n", toggle);
+                rc = 1;
+                break;
+            }
+            ds4_profile_token(gen_done, ds4_session_pos(session));
             const double token_t0 = bench_now_sec();
 #if defined(DS4_BENCH_HAVE_CUDA_PROFILER)
             if (gen_done == cuda_profile_start && cudaProfilerStart) {
@@ -964,6 +1034,9 @@ int main(int argc, char **argv) {
             }
 #endif
             const double token_t1 = bench_now_sec();
+            if (want_steps) {
+                printf("step %d %d %.6f\n", gen_done, variant, (token_t1 - token_t0) * 1e3);
+            }
             /* Diagnostic: DS4_BENCH_DECODE_LOGITS_HASH prints an FNV-1a hash of
              * every decode step's full logits, to compare arms bit for bit. */
             if (!speculative && getenv("DS4_BENCH_DECODE_LOGITS_HASH")) {
@@ -1001,6 +1074,10 @@ int main(int argc, char **argv) {
             }
         }
         const double gen_t1 = bench_now_sec();
+        ds4_profile_request_end();
+#ifdef __APPLE__
+        if (tl_env && tl_env[0]) ds4_gpu_timeline_set_enabled(0);
+#endif
         if (cfg.show_output && gen_token_buf && gen_token_count > 0) {
             fprintf(stderr, "ds4-bench: gen[ctx=%d] decoded text: \"", frontier);
             for (int i = 0; i < gen_token_count; i++) {

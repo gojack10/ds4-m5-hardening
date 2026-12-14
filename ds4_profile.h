@@ -41,6 +41,28 @@ void ds4_profile_request_begin(const char *request_id);
 void ds4_profile_token(int completion, int pos);
 void ds4_profile_request_end(void);
 
+/* Engine and steering metadata written once per startup/change to tokens.jsonl. */
+typedef struct {
+    const char *model_path;
+    const char *model_name;
+    const char *backend;
+    uint64_t model_bytes;
+    uint32_t layers;
+    uint32_t experts;
+    uint32_t experts_used;
+    uint64_t expert_bytes;
+    int ctx;
+    int power_percent;
+    uint32_t prefill_chunk;
+    int ssd_streaming;
+    uint32_t cache_experts;
+    uint32_t cache_decode_ext;
+    uint32_t cache_prefill_keep;
+} ds4_profile_engine_meta;
+
+void ds4_profile_engine_info(const ds4_profile_engine_meta *meta);
+void ds4_profile_steering_info(const char *path, uint32_t site, float strength, int positive_only);
+
 /* Events, callable from any thread. Times are ds4_profile_now() values;
  * GPU and kernel times are Metal's seconds. */
 void ds4_profile_batch(uint64_t commit_ns, const char *label, int keepalive,
@@ -49,6 +71,9 @@ void ds4_profile_batch(uint64_t commit_ns, const char *label, int keepalive,
 void ds4_profile_read(uint64_t t0, uint64_t t1, uint64_t offset, uint64_t bytes);
 void ds4_profile_wait(uint64_t t0, uint64_t t1, const char *label);
 void ds4_profile_layer(uint32_t layer);
+void ds4_profile_prefill_layer(uint32_t layer, uint32_t pos, uint32_t rows, int encoder_resident,
+                               uint64_t t_start, uint64_t map_ns, uint64_t engram_ns,
+                               uint64_t encode_ns, uint64_t drain_ns, uint64_t seed_ns);
 
 /* Expert-cache trace, called by the thread that owns generation. missing_mask
  * bit i is set when ids[i] was not resident. frequency[e] is how many times a
@@ -66,20 +91,54 @@ void ds4_profile_withhold_read_range(uint64_t offset, uint64_t bytes);
 
 #else
 
+typedef struct {
+    const char *model_path;
+    const char *model_name;
+    const char *backend;
+    uint64_t model_bytes;
+    uint32_t layers;
+    uint32_t experts;
+    uint32_t experts_used;
+    uint64_t expert_bytes;
+    int ctx;
+    int power_percent;
+    uint32_t prefill_chunk;
+    int ssd_streaming;
+    uint32_t cache_experts;
+    uint32_t cache_decode_ext;
+    uint32_t cache_prefill_keep;
+} ds4_profile_engine_meta;
+
 static inline int ds4_profile_on(void) { return 0; }
 static inline uint64_t ds4_profile_now(void) { return 0; }
 static inline void ds4_profile_request_begin(const char *request_id) { (void)request_id; }
 static inline void ds4_profile_token(int completion, int pos) { (void)completion; (void)pos; }
 static inline void ds4_profile_request_end(void) {}
+static inline void ds4_profile_engine_info(const ds4_profile_engine_meta *meta) { (void)meta; }
+static inline void ds4_profile_steering_info(const char *path, uint32_t site, float strength, int positive_only) {
+    (void)path; (void)site; (void)strength; (void)positive_only;
+}
+static inline void ds4_profile_read(uint64_t t0, uint64_t t1, uint64_t offset, uint64_t bytes) {
+    (void)t0; (void)t1; (void)offset; (void)bytes;
+}
 static inline void ds4_profile_wait(uint64_t t0, uint64_t t1, const char *label) {
     (void)t0; (void)t1; (void)label;
 }
 static inline void ds4_profile_layer(uint32_t layer) { (void)layer; }
+static inline void ds4_profile_prefill_layer(uint32_t layer, uint32_t pos, uint32_t rows, int encoder_resident,
+                                             uint64_t t_start, uint64_t map_ns, uint64_t engram_ns,
+                                             uint64_t encode_ns, uint64_t drain_ns, uint64_t seed_ns) {
+    (void)layer; (void)pos; (void)rows; (void)encoder_resident;
+    (void)t_start; (void)map_ns; (void)engram_ns; (void)encode_ns; (void)drain_ns; (void)seed_ns;
+}
 
 #endif
 
 #ifdef DS4_PROFILE_IMPLEMENTATION
 
+#include <CommonCrypto/CommonDigest.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -89,11 +148,13 @@ static inline void ds4_profile_layer(uint32_t layer) { (void)layer; }
 #include <time.h>
 #include <unistd.h>
 
+extern char **environ;
+
 #define GPU_COUNTERS_IMPLEMENTATION
 #include "ds4_gpu_counters.h"
 
 enum { DS4_PROFILE_BATCH, DS4_PROFILE_READ, DS4_PROFILE_WAIT, DS4_PROFILE_LAYER,
-       DS4_PROFILE_PICK, DS4_PROFILE_EVICT };
+       DS4_PROFILE_PICK, DS4_PROFILE_EVICT, DS4_PROFILE_PREFILL_LAYER };
 enum { DS4_PROFILE_EVENT_CAP = 131072, DS4_PROFILE_LABEL = 32, DS4_PROFILE_PICK_IDS = 8,
        DS4_PROFILE_PREFILL_CAP = 2048, DS4_PROFILE_EXPERT_CAP = 512,
        DS4_PROFILE_QUEUE_CAP = 8, DS4_PROFILE_INLINE_EVENTS = 2048 };
@@ -101,10 +162,12 @@ enum { DS4_PROFILE_EVENT_CAP = 131072, DS4_PROFILE_LABEL = 32, DS4_PROFILE_PICK_
 typedef struct {
     uint8_t kind, keepalive;
     uint32_t layer;
-    uint64_t t0, t1;            /* batch: commit, completion handler */
-    uint64_t gpu0, gpu1;        /* batch: GPU start, end */
+    uint32_t pos, rows;         /* prefill_layer: start pos, row count */
+    uint64_t t0, t1;            /* batch: commit, completion handler; prefill_layer: t_start, map_ns */
+    uint64_t gpu0, gpu1;        /* batch: GPU start, end; prefill_layer: engram_ns, encode_ns */
     uint64_t kernel0, kernel1;  /* batch: driver start, end; read: offset, bytes;
-                                 * pick: missing mask; evict: expert, hotness */
+                                 * pick: missing mask; evict: expert, hotness;
+                                 * prefill_layer: drain_ns, seed_ns */
     uint16_t ids[DS4_PROFILE_PICK_IDS];     /* pick: selected expert ids */
     uint8_t n_ids;
     char label[DS4_PROFILE_LABEL];
@@ -191,6 +254,114 @@ static void ds4_profile_text(char *dst, size_t cap, const char *src) {
     dst[n] = 0;
 }
 
+static uint64_t ds4_profile_write_json_str(FILE *fp, const char *s) {
+    uint64_t n = 0;
+    if (!s) {
+        int w = fputs("null", fp);
+        return w >= 0 ? 4u : 0u;
+    }
+    fputc('"', fp);
+    n++;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        int w = 0;
+        switch (*p) {
+        case '"':  w = fputs("\\\"", fp) >= 0 ? 2 : 0; break;
+        case '\\': w = fputs("\\\\", fp) >= 0 ? 2 : 0; break;
+        case '\b': w = fputs("\\b", fp) >= 0 ? 2 : 0; break;
+        case '\f': w = fputs("\\f", fp) >= 0 ? 2 : 0; break;
+        case '\n': w = fputs("\\n", fp) >= 0 ? 2 : 0; break;
+        case '\r': w = fputs("\\r", fp) >= 0 ? 2 : 0; break;
+        case '\t': w = fputs("\\t", fp) >= 0 ? 2 : 0; break;
+        default:
+            if (*p < 0x20) w = fprintf(fp, "\\u%04x", (unsigned)*p);
+            else { fputc((char)*p, fp); w = 1; }
+            break;
+        }
+        if (w > 0) n += (uint64_t)w;
+    }
+    fputc('"', fp);
+    n++;
+    return n;
+}
+
+static const char *ds4_profile_basename(const char *path) {
+    if (!path) return NULL;
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static int ds4_profile_env_name_sensitive(const char *name, size_t len) {
+    char buf[128];
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    memcpy(buf, name, len);
+    buf[len] = '\0';
+    return strstr(buf, "API_KEY") != NULL ||
+           strstr(buf, "SECRET") != NULL ||
+           strstr(buf, "PASSWORD") != NULL ||
+           strstr(buf, "AUTH") != NULL;
+}
+
+static void ds4_profile_self_identity(char path_out[PATH_MAX], char sha_out[65]) {
+    path_out[0] = '\0';
+    sha_out[0] = '\0';
+    char raw[PATH_MAX];
+    uint32_t sz = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) != 0) return;
+    if (!realpath(raw, path_out)) {
+        snprintf(path_out, PATH_MAX, "%s", raw);
+    }
+    FILE *fp = fopen(path_out, "rb");
+    if (!fp) return;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    unsigned char buf[65536];
+    size_t nr;
+    while ((nr = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)nr);
+    }
+    int err = ferror(fp);
+    fclose(fp);
+    if (err) return;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        sha_out[i * 2] = hex[digest[i] >> 4];
+        sha_out[i * 2 + 1] = hex[digest[i] & 0xf];
+    }
+    sha_out[64] = '\0';
+}
+
+static uint64_t ds4_profile_write_ds4_env(FILE *fp) {
+    uint64_t bytes = 0;
+    fputc('{', fp);
+    bytes++;
+    int first = 1;
+    if (environ) {
+        for (char **ep = environ; *ep; ep++) {
+            const char *entry = *ep;
+            if (strncmp(entry, "DS4_", 4) != 0) continue;
+            const char *eq = strchr(entry, '=');
+            if (!eq) continue;
+            const size_t klen = (size_t)(eq - entry);
+            if (ds4_profile_env_name_sensitive(entry, klen)) continue;
+            if (!first) { fputc(',', fp); bytes++; }
+            first = 0;
+            char key[256];
+            size_t copy = klen < sizeof(key) - 1 ? klen : sizeof(key) - 1;
+            memcpy(key, entry, copy);
+            key[copy] = '\0';
+            bytes += ds4_profile_write_json_str(fp, key);
+            fputc(':', fp);
+            bytes++;
+            bytes += ds4_profile_write_json_str(fp, eq + 1);
+        }
+    }
+    fputc('}', fp);
+    bytes++;
+    return bytes;
+}
+
 static int ds4_profile_open(ds4_profile_file *f, const char *dir, const char *name, uint64_t cap) {
     snprintf(f->path, sizeof(f->path), "%s/%s.jsonl", dir, name);
     snprintf(f->old, sizeof(f->old), "%s/%s.1.jsonl", dir, name);
@@ -260,11 +431,31 @@ int ds4_profile_on(void) {
             uint64_t t = ds4_profile_now();
             for (int i = 0; i < 1024; i++) (void)ds4_profile_now();
             const uint64_t clock_ns = (ds4_profile_now() - t) / 1024;
-            const int n = fprintf(g_profile.tokens.fp,
-                "{\"k\":\"start\",\"pid\":%d,\"ts\":%lld.%03ld,\"clock_ns\":%llu}\n",
+            char self_path[PATH_MAX], self_sha[65];
+            ds4_profile_self_identity(self_path, self_sha);
+            uint64_t start_bytes = 0;
+            int n = fprintf(g_profile.tokens.fp,
+                "{\"k\":\"start\",\"pid\":%d,\"ts\":%lld.%03ld,\"clock_ns\":%llu,\"binary\":",
                 (int)getpid(), (long long)wall.tv_sec, wall.tv_nsec / 1000000,
                 (unsigned long long)clock_ns);
-            if (n > 0) g_profile.tokens.bytes += (uint64_t)n;
+            if (n > 0) start_bytes += (uint64_t)n;
+            start_bytes += ds4_profile_write_json_str(g_profile.tokens.fp, self_path[0] ? self_path : NULL);
+            n = fputs(",\"binary_sha256\":", g_profile.tokens.fp);
+            if (n >= 0) start_bytes += 17u;
+            start_bytes += ds4_profile_write_json_str(g_profile.tokens.fp, self_sha[0] ? self_sha : NULL);
+            n = fputs(",\"git_sha\":", g_profile.tokens.fp);
+            if (n >= 0) start_bytes += 11u;
+#ifdef DS4_GIT_SHA
+            start_bytes += ds4_profile_write_json_str(g_profile.tokens.fp, DS4_GIT_SHA);
+#else
+            start_bytes += ds4_profile_write_json_str(g_profile.tokens.fp, NULL);
+#endif
+            n = fputs(",\"ds4_env\":", g_profile.tokens.fp);
+            if (n >= 0) start_bytes += 11u;
+            start_bytes += ds4_profile_write_ds4_env(g_profile.tokens.fp);
+            n = fputs("}\n", g_profile.tokens.fp);
+            if (n >= 0) start_bytes += 2u;
+            g_profile.tokens.bytes += start_bytes;
             fflush(g_profile.tokens.fp);
             const char *sync_env = getenv("DS4_PROFILE_SYNC");
             if (!(sync_env && *sync_env && strcmp(sync_env, "0") != 0)) {
@@ -368,6 +559,119 @@ void ds4_profile_layer(uint32_t layer) {
         e->t0 = now;
     }
     os_unfair_lock_unlock(&g_profile.lock);
+}
+
+void ds4_profile_prefill_layer(uint32_t layer, uint32_t pos, uint32_t rows, int encoder_resident,
+                               uint64_t t_start, uint64_t map_ns, uint64_t engram_ns,
+                               uint64_t encode_ns, uint64_t drain_ns, uint64_t seed_ns) {
+    if (!ds4_profile_on()) return;
+    os_unfair_lock_lock(&g_profile.lock);
+    ds4_profile_event *e = ds4_profile_slot();
+    if (e) {
+        e->kind = DS4_PROFILE_PREFILL_LAYER;
+        e->keepalive = encoder_resident != 0;
+        e->layer = layer;
+        e->pos = pos;
+        e->rows = rows;
+        e->t0 = t_start;
+        e->t1 = map_ns;
+        e->gpu0 = engram_ns;
+        e->gpu1 = encode_ns;
+        e->kernel0 = drain_ns;
+        e->kernel1 = seed_ns;
+    }
+    os_unfair_lock_unlock(&g_profile.lock);
+}
+
+static void ds4_profile_meta_lock(void) {
+    if (g_profile.async_mode) {
+        pthread_mutex_lock(&g_profile.queue_mu);
+        ds4_profile_drain_locked();
+    } else {
+        os_unfair_lock_lock(&g_profile.segment_lock);
+    }
+}
+
+static void ds4_profile_meta_unlock(void) {
+    if (g_profile.async_mode) {
+        pthread_mutex_unlock(&g_profile.queue_mu);
+    } else {
+        os_unfair_lock_unlock(&g_profile.segment_lock);
+    }
+}
+
+void ds4_profile_engine_info(const ds4_profile_engine_meta *meta) {
+    if (!meta || !ds4_profile_on()) return;
+    struct timespec wall;
+    clock_gettime(CLOCK_REALTIME, &wall);
+    ds4_profile_meta_lock();
+    if (g_profile.tokens.fp) {
+        uint64_t bytes = 0;
+        int n = fprintf(g_profile.tokens.fp,
+            "{\"k\":\"engine\",\"pid\":%d,\"ts\":%lld.%03ld,\"model\":",
+            (int)getpid(), (long long)wall.tv_sec, wall.tv_nsec / 1000000);
+        if (n > 0) bytes += (uint64_t)n;
+        bytes += ds4_profile_write_json_str(g_profile.tokens.fp, ds4_profile_basename(meta->model_path));
+        n = fputs(",\"model_name\":", g_profile.tokens.fp);
+        if (n >= 0) bytes += 14u;
+        bytes += ds4_profile_write_json_str(g_profile.tokens.fp, meta->model_name);
+        n = fputs(",\"backend\":", g_profile.tokens.fp);
+        if (n >= 0) bytes += 11u;
+        bytes += ds4_profile_write_json_str(g_profile.tokens.fp, meta->backend);
+        n = fprintf(g_profile.tokens.fp,
+            ",\"model_bytes\":%llu,\"layers\":%u,\"experts\":%u,\"experts_used\":%u,"
+            "\"expert_bytes\":%llu,\"ctx\":%d,\"power\":%d,\"prefill_chunk\":%u,"
+            "\"ssd_streaming\":%d,\"cache_experts\":%u,\"cache_decode_ext\":%u,"
+            "\"cache_prefill_keep\":%u}\n",
+            (unsigned long long)meta->model_bytes, meta->layers, meta->experts, meta->experts_used,
+            (unsigned long long)meta->expert_bytes, meta->ctx, meta->power_percent,
+            meta->prefill_chunk, meta->ssd_streaming ? 1 : 0, meta->cache_experts,
+            meta->cache_decode_ext, meta->cache_prefill_keep);
+        if (n > 0) bytes += (uint64_t)n;
+        g_profile.tokens.bytes += bytes;
+        fflush(g_profile.tokens.fp);
+        ds4_profile_rotate(&g_profile.tokens);
+    }
+    ds4_profile_meta_unlock();
+}
+
+void ds4_profile_steering_info(const char *path, uint32_t site, float strength, int positive_only) {
+    if (!path || !*path || !ds4_profile_on()) return;
+    static char last_path[256];
+    static uint32_t last_site;
+    static float last_strength;
+    static int last_pos_only = -1;
+    const char *base = ds4_profile_basename(path);
+    struct timespec wall;
+    clock_gettime(CLOCK_REALTIME, &wall);
+    ds4_profile_meta_lock();
+    if (last_pos_only == (positive_only ? 1 : 0) &&
+        last_site == site &&
+        last_strength == strength &&
+        base && strcmp(last_path, base) == 0) {
+        ds4_profile_meta_unlock();
+        return;
+    }
+    snprintf(last_path, sizeof(last_path), "%s", base ? base : "");
+    last_site = site;
+    last_strength = strength;
+    last_pos_only = positive_only ? 1 : 0;
+    if (g_profile.tokens.fp) {
+        uint64_t bytes = 0;
+        int n = fprintf(g_profile.tokens.fp,
+            "{\"k\":\"steering\",\"pid\":%d,\"ts\":%lld.%03ld,\"file\":",
+            (int)getpid(), (long long)wall.tv_sec, wall.tv_nsec / 1000000);
+        if (n > 0) bytes += (uint64_t)n;
+        bytes += ds4_profile_write_json_str(g_profile.tokens.fp, base);
+        n = fprintf(g_profile.tokens.fp,
+            ",\"site\":%u,\"strength\":%.6g,\"positive_only\":%d}\n",
+            site, (double)strength, positive_only ? 1 : 0);
+        if (n > 0) bytes += (uint64_t)n;
+        g_profile.tokens.bytes += bytes;
+        fflush(g_profile.tokens.fp);
+        ds4_profile_rotate(&g_profile.tokens);
+    }
+    ds4_profile_meta_unlock();
 }
 
 void ds4_profile_pick(uint32_t layer, const int32_t *ids, uint32_t n_ids, uint32_t missing_mask) {
@@ -505,6 +809,13 @@ static void ds4_profile_write_job(const ds4_profile_job *job, const gpu_counters
             w = fprintf(fp, "{\"seg\":%llu,\"k\":\"evict\",\"layer\":%u,\"expert\":%s,\"hot\":%llu,\"counted\":%d,\"t\":%.1f}\n",
                 (unsigned long long)seg, e->layer, expert,
                 (unsigned long long)e->kernel1, e->keepalive, ds4_profile_us(e->t0, t0));
+        } else if (e->kind == DS4_PROFILE_PREFILL_LAYER) {
+            w = fprintf(fp, "{\"seg\":%llu,\"k\":\"prefill_layer\",\"layer\":%u,\"pos\":%u,\"rows\":%u,"
+                "\"enc_res\":%d,\"t\":%.1f,\"map_ms\":%.3f,\"engram_ms\":%.3f,"
+                "\"encode_ms\":%.3f,\"drain_ms\":%.3f,\"seed_ms\":%.3f}\n",
+                (unsigned long long)seg, e->layer, e->pos, e->rows, e->keepalive,
+                ds4_profile_us(e->t0, t0),
+                e->t1 / 1e6, e->gpu0 / 1e6, e->gpu1 / 1e6, e->kernel0 / 1e6, e->kernel1 / 1e6);
         } else {
             w = fprintf(fp, "{\"seg\":%llu,\"k\":\"layer\",\"layer\":%u,\"t\":%.1f}\n",
                 (unsigned long long)seg, e->layer, ds4_profile_us(e->t0, t0));
