@@ -43765,38 +43765,27 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
     return true;
 }
 
-/* Seed from the current mapped layer, avoiding a second disk pass. Recent
- * routes take precedence over the rest of the prompt's popular experts. */
+/* Seed from the current mapped layer using cross-layer comparable frequency
+ * scores accumulated across all chunks of the layer, avoiding a second disk pass. */
 static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
-                             const ds4_layer_weights *l, uint32_t il, uint32_t count) {
+                             const ds4_layer_weights *l, uint32_t il,
+                             const uint32_t *layer_freq, uint32_t layer_weight_total) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     if (!g->streaming || getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
-    uint32_t target = ds4_gpu_stream_expert_cache_configured_count() / DS4_N_LAYER;
-    if (target > DS4_N_EXPERT) target = DS4_N_EXPERT;
-    if (!target) return true;
-    const int32_t *selected = ds4_gpu_tensor_contents(g->batch.selected);
-    if (!selected) return false;
-    uint32_t frequency[DS4_MAX_EXPERT] = {0};
-    const uint32_t recent = count < 32u ? count : 32u;
-    for (uint32_t t = 0; t < count; t++) {
-        for (uint32_t j = 0; j < DS4_N_EXPERT_USED; j++) {
-            const int32_t id = selected[t * DS4_N_EXPERT_USED + j];
-            if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) return false;
-            frequency[id] += 1u + (t >= count - recent ? count * DS4_N_EXPERT_USED : 0u);
-        }
+    if (!layer_freq || layer_weight_total == 0) return true;
+    uint32_t scores[DS4_MAX_EXPERT] = {0};
+    for (uint32_t e = 0; e < DS4_N_EXPERT; e++) {
+        if (layer_freq[e] == 0) continue;
+        uint64_t sc = ((uint64_t)layer_freq[e] * 4096ull + layer_weight_total / 2u) /
+                      (uint64_t)layer_weight_total;
+        if (sc == 0) sc = 1;
+        if (sc > 4096ull) sc = 4096ull;
+        scores[e] = (uint32_t)sc;
     }
     int32_t experts[DS4_MAX_EXPERT];
-    uint32_t priority[DS4_MAX_EXPERT], n = 0;
-    while (n < target) {
-        uint32_t best = 0;
-        for (uint32_t i = 1; i < DS4_N_EXPERT; i++)
-            if (frequency[i] > frequency[best]) best = i;
-        if (!frequency[best]) break;
-        experts[n] = (int32_t)best;
-        priority[n] = metal_graph_streaming_builtin_hotness(target - n, target);
-        n++;
-        frequency[best] = 0;
-    }
+    uint32_t priority[DS4_MAX_EXPERT];
+    const uint32_t n = ds4_gpu_stream_expert_cache_plan_seed_layer(
+        il, scores, DS4_N_EXPERT, DS4_N_LAYER - il, experts, priority);
     if (!n) return true;
     const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m, l, il,
         routed_expert_row_bytes(l->ffn_gate_exps) * DS4_N_FF_EXP,
@@ -43806,7 +43795,7 @@ static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
     const bool ended = ds4_gpu_end_commands() != 0;
     return ended && ok;
 #else
-    (void)g; (void)m; (void)l; (void)il; (void)count;
+    (void)g; (void)m; (void)l; (void)il; (void)layer_freq; (void)layer_weight_total;
     return true;
 #endif
 }
@@ -44300,6 +44289,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             if (ok && first) ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
                 first - warm, warm, false, batch_hc, batch_attention, cancel, cancel_ud);
         }
+        uint32_t layer_freq[DS4_MAX_EXPERT] = {0};
+        uint32_t layer_weight_total = 0;
         for (uint32_t off = first; ok && off < total_count;
              off += suffix_all ? chunk - off % chunk : chunk) {
             if (cancel && cancel(cancel_ud)) { ok = false; break; }
@@ -44496,7 +44487,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             if (ok && !encoder_only && off + count == total_count && g->streaming &&
                 ds4_gpu_commands_active() &&
                 !getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) {
-                uint32_t seed_target = ds4_gpu_stream_expert_cache_configured_count() / DS4_N_LAYER;
+                uint32_t seed_target = (ds4_gpu_stream_expert_cache_configured_count() / DS4_N_LAYER) * 2u;
                 if (seed_target > DS4_N_EXPERT) seed_target = DS4_N_EXPERT;
                 if (seed_target != 0 && ds4_gpu_flush_commands()) {
                     const ds4_layer_weights *sl = &w->layer[il];
@@ -44511,8 +44502,29 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             if (g->tp_world == 2 && ds4_gpu_tp_failed()) ok = false;
             const uint64_t ns_done = want_layer_timing ? ds4_profile_now() : 0;
             const double t_done = (profile && !ns_done) ? now_sec() : 0;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+            if (ok && !encoder_only && g->streaming &&
+                !getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) {
+                const int32_t *selected = ds4_gpu_tensor_contents(g->batch.selected);
+                if (!selected) {
+                    ok = false;
+                } else {
+                    for (uint32_t t = 0; t < count; t++) {
+                        const uint32_t rem = total_count - (off + t);
+                        const uint32_t w_tok = rem <= 32u ? 3u : (rem <= 128u ? 2u : 1u);
+                        layer_weight_total += w_tok;
+                        for (uint32_t j = 0; j < DS4_N_EXPERT_USED; j++) {
+                            const int32_t id = selected[t * DS4_N_EXPERT_USED + j];
+                            if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) { ok = false; break; }
+                            layer_freq[(uint32_t)id] += w_tok;
+                        }
+                        if (!ok) break;
+                    }
+                }
+            }
+#endif
             if (ok && !encoder_only && off + count == total_count)
-                ok = ds41_prefill_seed(g, m, &w->layer[il], il, count);
+                ok = ds41_prefill_seed(g, m, &w->layer[il], il, layer_freq, layer_weight_total);
             if (engram_prefetched && ds41_engram_layer(il) && off + count == total_count &&
                 !ds41_engram_prefetch_join(&engram_prefetch, !ok)) ok = false;
             const uint64_t ns_seed = want_layer_timing ? ds4_profile_now() : 0;

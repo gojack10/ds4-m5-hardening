@@ -581,6 +581,16 @@ void ds4_gpu_stream_expert_cache_prelock_slots(
         uint32_t max_new,
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes);
+/* Plan cross-layer globally optimal prefill seed experts for `layer` given
+ * normalized scores[0..n_total-1]. Updates hotness of already-cached entries
+ * and returns experts to copy via ds4_gpu_stream_expert_cache_seed_experts_gpu_copy. */
+uint32_t ds4_gpu_stream_expert_cache_plan_seed_layer(
+        uint32_t        layer,
+        const uint32_t *scores,
+        uint32_t        n_total,
+        uint32_t        layers_remaining,
+        int32_t        *experts_out,
+        uint32_t       *priorities_out);
 #endif
 void ds4_gpu_print_memory_report(const char *label);
 
