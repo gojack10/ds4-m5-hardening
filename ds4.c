@@ -21343,7 +21343,8 @@ static bool metal_graph_stream_prefill_layer_pagein_start(
         metal_graph_stream_prefill_layer_pagein_threads();
     ds4_model_map_span_vec spans = {0};
     if (model->non_routed_weights_locked && pread_only && !decode_only &&
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
+        (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA ||
+         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41)) {
         /* The engine has already wired the static tensors of every layer.
          * Only the routed matrices can incur a page fault during this sweep. */
         const ds4_layer_weights *l = &weights->layer[il];
@@ -43540,7 +43541,7 @@ static bool ds41_router_batch(ds41_gpu_graph *g, const ds4_model *m,
  * ds41_moe_expand_batch, which folds it into the expand. */
 static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
                            const ds4_layer_weights *l, uint32_t il, uint32_t count,
-                           bool shared_owner, bool shared_down) {
+                           bool shared_owner, bool shared_down, bool force_resident) {
     ds41_prefill_row *b = &g->batch;
     const uint64_t gate_row = routed_expert_row_bytes(l->ffn_gate_exps);
     const uint64_t down_row = routed_expert_row_bytes(l->ffn_down_exps);
@@ -43593,7 +43594,7 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
             gate_row * DS4_N_FF_EXP, gate_row, down_row * DS4_N_EMBD, down_row,
             DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, b->selected, b->route_weights,
             DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, b->norm,
-            il, count, &mid_f16, !g->verify_prefix)) &&
+            il, count, &mid_f16, force_resident)) &&
         (!shared_owner || (!balance_shared && g->tp_rank != (il & 1u)) ||
             ds4_gpu_add_tensor(b->routed, b->routed, b->shared, count * DS4_N_EMBD)) &&
         ds41_sum_partial_batch(g, b->routed, il, DS4_TP_GATE_FFN, count);
@@ -44463,7 +44464,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 }
             }
             if (ok && batch_moe) {
-                ok = ds41_moe_batch(g, m, &w->layer[il], il, count, false, true);
+                ok = ds41_moe_batch(g, m, &w->layer[il], il, count, false, true, !g->verify_prefix);
                 DS41_STAGE("shared/routed ffn");
                 if (ok && batch_hc) {
                     ok = ds4_gpu_add_tensor(active.block, active.routed, active.shared, count * DS4_N_EMBD) &&
@@ -44491,6 +44492,21 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             }
             const uint64_t ns_encoded = want_layer_timing ? ds4_profile_now() : 0;
             const double t_encoded = (profile && !ns_encoded) ? now_sec() : 0;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+            if (ok && !encoder_only && off + count == total_count && g->streaming &&
+                ds4_gpu_commands_active() &&
+                !getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) {
+                uint32_t seed_target = ds4_gpu_stream_expert_cache_configured_count() / DS4_N_LAYER;
+                if (seed_target > DS4_N_EXPERT) seed_target = DS4_N_EXPERT;
+                if (seed_target != 0 && ds4_gpu_flush_commands()) {
+                    const ds4_layer_weights *sl = &w->layer[il];
+                    ds4_gpu_stream_expert_cache_prelock_slots(
+                        seed_target, seed_target,
+                        routed_expert_row_bytes(sl->ffn_gate_exps) * DS4_N_FF_EXP,
+                        routed_expert_row_bytes(sl->ffn_down_exps) * DS4_N_EMBD);
+                }
+            }
+#endif
             if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
             if (g->tp_world == 2 && ds4_gpu_tp_failed()) ok = false;
             const uint64_t ns_done = want_layer_timing ? ds4_profile_now() : 0;
@@ -44602,10 +44618,43 @@ static bool ds41_cuda_row_batch_supported(const ds41_gpu_graph *g, const ds4_wei
 #endif
 }
 
+static bool ds41_metal_short_prefill_supported(const ds41_gpu_graph *g, const ds4_weights *w) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (!g->streaming || g->tp_world != 1 || g->quality || g->imatrix || g->image_count ||
+        getenv("DS4_METAL_DISABLE_V41_SHORT_PREFILL_EXACT") != NULL) return false;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        if (l->ffn_gate_exps->type != DS4_TENSOR_IQ2_XXS ||
+            l->ffn_up_exps->type != DS4_TENSOR_IQ2_XXS ||
+            l->ffn_down_exps->type != DS4_TENSOR_Q2_K ||
+            l->attn_q_a->type != DS4_TENSOR_Q8_0 ||
+            l->attn_kv->type != DS4_TENSOR_Q8_0 ||
+            l->attn_q_b->type != DS4_TENSOR_Q8_0 ||
+            l->attn_output_a->type != DS4_TENSOR_Q8_0 ||
+            l->attn_output_b->type != DS4_TENSOR_Q8_0 ||
+            l->ffn_gate_shexp->type != DS4_TENSOR_Q8_0 ||
+            l->ffn_up_shexp->type != DS4_TENSOR_Q8_0 ||
+            l->ffn_down_shexp->type != DS4_TENSOR_Q8_0 ||
+            l->ffn_gate_inp->type != DS4_TENSOR_F32 ||
+            l->hc_attn_fn->type != DS4_TENSOR_F16 ||
+            l->hc_ffn_fn->type != DS4_TENSOR_F16) return false;
+    }
+    return ds4_gpu_stream_expert_cache_configured_count() >= DS4_N_EXPERT;
+#else
+    (void)g; (void)w;
+    return false;
+#endif
+}
+
 static uint32_t ds41_short_prefill_count(const ds41_gpu_graph *g, const ds4_weights *w,
                                         uint32_t remaining) {
-    if (remaining < 2u || remaining >= 256u ||
-        getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL") || !ds41_cuda_row_batch_supported(g, w))
+    if (remaining < 2u || getenv("DS4_METAL_DISABLE_V41_LAYER_PREFILL")) return 0;
+    if (ds41_metal_short_prefill_supported(g, w)) {
+        if (ds41_prefill_count(g, remaining) > 1u) return 0;
+        uint32_t cap = g->prefill_cap < 800u ? g->prefill_cap : 800u;
+        return remaining < cap ? remaining : cap;
+    }
+    if (remaining >= 256u || !ds41_cuda_row_batch_supported(g, w))
         return 0;
     if (g->tp_world == 2 && (!ds41_tp_batch_enabled(g) ||
         getenv("DS4_METAL_DISABLE_V41_TP_SMALL_PREFILL"))) return 0;
@@ -44721,7 +44770,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
         /* One session's consecutive rows publish, index and attend as a batch
          * on Metal; the CUDA row batches keep the per-row decode kernels. */
 #ifdef __APPLE__
-        const bool batch_attention = prefill_only;
+        const bool batch_attention = prefill_only && !g->streaming;
 #else
         const bool batch_attention = false;
 #endif
@@ -44771,7 +44820,8 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
             if (ok) ok = ds4_gpu_dsv41_quantize(active.block, DS4_N_EMBD, rows, DS4_V41_BF16);
         }
         if (ok) ok = ds41_after_attention_batch(&active, model, l, rows, expanded) &&
-            ds41_moe_batch(g, model, l, il, rows, shared_owner, !expanded) &&
+            ds41_moe_batch(g, model, l, il, rows, shared_owner, !expanded,
+                           !g->streaming && !g->verify_prefix) &&
             (expanded ? ds41_moe_expand_batch(&active, model, l, rows) :
              ((shared_owner ? ds4_gpu_tensor_copy(active.block, 0, active.routed, 0,
                   (uint64_t)rows * DS4_N_EMBD * sizeof(float)) :
@@ -44836,8 +44886,282 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
     return ok;
 }
 
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+/* Layer-major exact-reduction-order short prefill for streaming Metal:
+ * executes up to 800 tokens in one 40-layer pass using the exact scalar
+ * reduction order of ds41_graph_step (0-ULP bit-identical) while reading
+ * each missing routed expert at most once per layer. */
+static bool ds41_graph_short_prefill_exact(ds41_gpu_graph *g, const ds4_model *m,
+                                           const ds4_weights *w, const int *tokens, uint32_t count) {
+    if (!g->valid || count < 2u || count > g->prefill_cap || count > 800u ||
+        g->pos > g->ctx || count > g->ctx - g->pos) return false;
+    const uint32_t initial_start = g->pos;
+    uint32_t (*ids)[2][DS4_ENGRAM_COLS] = g->prefill_ids;
+    ds4_engram_history next_history = g->history;
+    if (!ds41_hash_tokens(g, &next_history, tokens, count, &ids[0][0][0])) return false;
+
+    const uint64_t engram_bytes = (uint64_t)count * DS4_ENGRAM_COLS * DS4_ENGRAM_DIM * sizeof(float);
+    float *engram_host = malloc((size_t)engram_bytes);
+    if (!engram_host) return false;
+    ds4_engram_prefetch *engram_read = ds4_engram_read_batch_start(
+            &g->table[0], ids[0][0], count, 2u * DS4_ENGRAM_COLS, engram_host);
+    if (!engram_read) { free(engram_host); return false; }
+
+    ds41_prefill_row active = {0};
+    bool ok = true;
+#define DS41_EXACT_VIEW(name, width) \
+    if (ok) ok = (active.name = ds4_gpu_tensor_view(g->batch.name, 0, \
+        (uint64_t)count * (width) * sizeof(float))) != NULL;
+    DS41_PREFILL_ROWS(DS41_EXACT_VIEW)
+#undef DS41_EXACT_VIEW
+
+    const float initial_pre[] = {1, 0, 0, 0};
+    if (ok) ok = ds4_gpu_begin_commands() != 0;
+    for (uint32_t t = 0; ok && t < count; t++) {
+        ok = ds4_gpu_tensor_write(g->rows_view[t].pre, 0, initial_pre, sizeof(initial_pre)) &&
+             ds4_gpu_embed_token_hc_tensor(g->rows_view[t].residual, m->map, m->size,
+                 w->token_embd->abs_offset, DS4_N_VOCAB, (uint32_t)tokens[t], DS4_N_EMBD, DS4_N_HC);
+    }
+    if (ok) ok = ds4_gpu_tensor_write(g->prefill_tokens, 0, tokens, (uint64_t)count * sizeof(int32_t));
+
+    const uint32_t previous = initial_start < 127u ? initial_start : 127u;
+    const uint32_t raw_start = (initial_start - previous) % 128u;
+    const uint32_t first_wrap = previous < 128u - raw_start ? previous : 128u - raw_start;
+    const uint32_t n_raw_total = previous + count;
+    const uint64_t kv_row_bytes = DS4_N_HEAD_DIM * sizeof(float);
+
+    for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        const uint32_t ratio = ds4_layer_compress_ratio(il);
+        const uint32_t owner = il < 8 ? 0u : il < 14 ? 1u : il < 20 ? 2u : 3u;
+        const uint32_t n_comp_max = ratio ? (initial_start + count) / ratio : 0u;
+
+        /* Engram at layers 1 and 14 (table 1 overlaps layers 2..13). */
+        if (ds41_engram_layer(il)) {
+            const uint32_t ei = il == 1 ? 0u : 1u;
+            const uint64_t eng_t0 = ds4_profile_now();
+            const bool read_ok = engram_read && ds4_engram_read_batch_finish(engram_read);
+            ds4_profile_wait(eng_t0, ds4_profile_now(), "engram");
+            engram_read = NULL;
+            ok = read_ok &&
+                 ds4_gpu_tensor_write(active.engram_rows, 0, engram_host, engram_bytes);
+            if (ok && ei == 0u) {
+                engram_read = ds4_engram_read_batch_start(
+                        &g->table[1], ids[0][1], count, 2u * DS4_ENGRAM_COLS, engram_host);
+                if (!engram_read) ok = false;
+            }
+            if (ok) {
+                ok = ds41_project_rows(active.engram_kv, m, l->engram_kv, active.engram_rows, count, true) &&
+                     ds4_gpu_dsv41_engram_add(active.residual, active.engram_kv,
+                         g->engram_q_norm[ei], g->engram_k_norm[ei], NULL, DS4_N_EMBD, count, DS4_RMS_EPS);
+            }
+        }
+
+        if (ok) {
+            ok = ds41_dspark_capture(g->dspark, il, initial_start, active.residual, count) &&
+                 ds4_gpu_dsv41_hc_block_input_rows(active.mix, active.x, active.norm, active.attn_split,
+                     active.residual, il ? active.ffn_split : active.pre, m->map, m->size,
+                     l->hc_attn_fn->abs_offset, l->hc_attn_scale->abs_offset,
+                     l->hc_attn_base->abs_offset, l->attn_norm->abs_offset,
+                     DS4_N_HC * DS4_N_EMBD, 24u, DS4_N_EMBD, DS4_N_HC,
+                     DS4_N_HC_SINKHORN_ITER, DS4_HC_EPS, DS4_RMS_EPS,
+                     count, il ? 24u : 4u);
+        }
+
+        /* Attention projections (exact scalar MV reduction order). */
+        if (ok) {
+            ok = ds4_gpu_matmul_q8_0_rows_exact_tensor(active.qr, m->map, m->size,
+                     l->attn_q_a->abs_offset, DS4_N_EMBD, DS4_N_LORA_Q, active.norm, count, 1) &&
+                 ds4_gpu_matmul_q8_0_rows_exact_tensor(active.kv, m->map, m->size,
+                     l->attn_kv->abs_offset, DS4_N_EMBD, DS4_N_HEAD_DIM, active.norm, count, 1) &&
+                 ds4_gpu_dsv41_norm_pair_rows(active.qr, active.qr, l->attn_q_a_norm->abs_offset, DS4_N_LORA_Q,
+                     active.kv, active.kv, l->attn_kv_a_norm->abs_offset, DS4_N_HEAD_DIM,
+                     m->map, m->size, DS4_RMS_EPS, count) &&
+                 ds4_gpu_matmul_q8_0_rows_exact_tensor(active.q, m->map, m->size,
+                     l->attn_q_b->abs_offset, DS4_N_LORA_Q, DS4_N_HEAD * DS4_N_HEAD_DIM, active.qr, count, 1);
+        }
+
+        /* RoPE + raw KV ring + raw_prefill + rewind log (exact decode rope_quantize order). */
+        if (ok) {
+            ok = ds4_gpu_dsv41_rope(active.q, DS4_N_HEAD_DIM, DS4_N_HEAD, count, initial_start, ratio != 0, false) &&
+                 ds4_gpu_dsv41_rope_quantize_rows(active.kv, g->raw_prefill, (uint64_t)previous * kv_row_bytes,
+                     DS4_N_HEAD_DIM, 1, count, initial_start, 1, ratio != 0, DS4_V41_FP8_E8M0);
+            if (ok && first_wrap)
+                ok = ds4_gpu_tensor_copy(g->raw_prefill, 0, g->window[il],
+                                         raw_start * kv_row_bytes, first_wrap * kv_row_bytes);
+            if (ok && previous > first_wrap)
+                ok = ds4_gpu_tensor_copy(g->raw_prefill, first_wrap * kv_row_bytes, g->window[il],
+                                         0, (previous - first_wrap) * kv_row_bytes);
+            if (ok)
+                ok = ds41_raw_log_write(g, il, g->raw_prefill, previous, initial_start, count);
+            if (ok) {
+                const uint32_t kept = n_raw_total < 128u ? n_raw_total : 128u;
+                const uint32_t slot = (initial_start + count - kept) % 128u;
+                const uint32_t part = kept < 128u - slot ? kept : 128u - slot;
+                ok = ds4_gpu_tensor_copy(g->window[il], slot * kv_row_bytes, g->raw_prefill,
+                         (n_raw_total - kept) * kv_row_bytes, part * kv_row_bytes) &&
+                     (kept == part || ds4_gpu_tensor_copy(g->window[il], 0, g->raw_prefill,
+                         (n_raw_total - kept + part) * kv_row_bytes, (kept - part) * kv_row_bytes));
+            }
+        }
+
+        /* Compressed KV publication (exact MV + decode rope_quantize order). */
+        if (ok && ds41_kv_source(il)) {
+            const uint32_t first = initial_start / ratio;
+            const uint32_t rows_c = (initial_start + count) / ratio - first;
+            if (ratio == 2u) {
+                ok = ds41_project_rows(active.pool_kv, m, l->attn_compressor_kv, active.norm, count, false) &&
+                     ds41_project_rows(active.pool_score, m, l->attn_compressor_gate, active.norm, count, false) &&
+                     ds4_gpu_dsv41_pool2(active.latent, active.pool_kv, active.pool_score,
+                         g->previous_kv[owner], g->previous_score[owner], DS4_N_HEAD_DIM, count, initial_start);
+            } else {
+                ok = ds41_project_rows(active.latent, m, l->attn_compressor_kv, active.norm, count, true);
+            }
+            if (ok && rows_c) {
+                ok = ds41_norm_batch(active.latent, active.latent, m, l->attn_compressor_norm, rows_c) &&
+                     ds41_project_rows(active.index_k, m, l->indexer_attn_k, active.latent, rows_c, true) &&
+                     ds41_norm_batch(active.index_k, active.index_k, m, l->indexer_k_norm, rows_c) &&
+                     ds4_gpu_dsv41_rope_quantize_rows(active.index_k, g->index_cache[owner],
+                         (uint64_t)first * DS4_N_INDEXER_HEAD_DIM * sizeof(float),
+                         DS4_N_INDEXER_HEAD_DIM, 1, rows_c, first * ratio, ratio, true, DS4_V41_FP4_E8M0) &&
+                     ds41_index_bf16_store(g, owner, first, rows_c) &&
+                     ds4_gpu_dsv41_rope_quantize_rows(active.latent, g->compressed[owner],
+                         (uint64_t)first * DS4_N_HEAD_DIM * sizeof(float),
+                         DS4_N_HEAD_DIM, 1, rows_c, first * ratio, ratio, true, DS4_V41_FP4_E4M3);
+            }
+        }
+
+        /* Indexer scoring & exact top-k selection on index-source layers. */
+        if (ok && ds41_index_source(il) && n_comp_max > 0u) {
+            ok = ds41_project_rows(active.index_q, m, l->indexer_attn_q_b, active.qr, count, true) &&
+                 ds4_gpu_dsv41_rope_quantize_rows(active.index_q, active.index_q, 0,
+                     DS4_N_INDEXER_HEAD_DIM, DS4_N_INDEXER_HEAD, count, initial_start, 1,
+                     true, DS4_V41_FP4_E8M0) &&
+                 ds41_project_rows(active.index_weights, m, l->indexer_proj, active.norm, count, true);
+            for (uint32_t t = 0; ok && t < count; t++) {
+                const uint32_t pos = initial_start + t;
+                const uint32_t n_comp_t = (pos + 1u) / ratio;
+                if (!n_comp_t) continue;
+                ds41_gpu_graph row = *g;
+                row.pos = pos;
+                row.index_q = g->rows_view[t].index_q;
+                row.index_weights = g->rows_view[t].index_weights;
+                row.selected_comp = g->rows_view[t].selected_comp;
+                row.block_mask = g->rows_view[t].block_mask;
+                if (il > 20u && (n_comp_t + 7u) / 8u > 2048u &&
+                    ds4_gpu_dsv41_indexer_candidates_tensor(row.selected_comp, row.index_scores, row.block_list,
+                        row.index_q, row.index_weights, g->index_cache[owner], row.block_mask, n_comp_t,
+                        1.0f / 64.0f, DS4_N_INDEXER_TOP_K, false)) {
+                    continue;
+                }
+                if (!ds41_index_score_tensor(&row, owner, n_comp_t, pos, ratio) &&
+                    !ds4_gpu_dsv41_indexer_score_row(row.index_scores, row.index_q, row.index_weights,
+                        g->index_cache[owner], g->index_bf16_ok ? g->index_bf16[owner] : NULL, n_comp_t)) {
+                    ok = false;
+                    break;
+                }
+                ok = ds41_attention_pick(&row, il);
+            }
+        }
+
+        /* Single-dispatch exact decode attention + inverse RoPE for all rows. */
+        if (ok) {
+            ok = ds4_gpu_dsv41_attention_decode_exact_rows(active.heads, m->map, m->size,
+                     l->attn_sinks->abs_offset, active.q, g->raw_prefill, previous,
+                     ratio ? g->compressed[owner] : NULL, active.selected_comp,
+                     initial_start, ratio, count, DS4_N_HEAD, DS4_N_HEAD_DIM, DS4_N_INDEXER_TOP_K) &&
+                 ds4_gpu_dsv41_rope_bf16(active.heads, DS4_N_HEAD_DIM, DS4_N_HEAD, count,
+                     initial_start, ratio != 0, true);
+        }
+
+        /* Attention output low + B + writer steering + HC expand (exact MV order). */
+        if (ok) {
+            ok = ds4_gpu_attention_output_low_q8_rows_exact_tensor(active.low, m->map, m->size,
+                     l->attn_output_a->abs_offset, 4096, DS4_N_LORA_O, DS4_N_OUT_GROUP,
+                     0, DS4_N_OUT_GROUP, active.heads, count) &&
+                 ds4_gpu_matmul_q8_0_rows_exact_tensor(active.block, m->map, m->size,
+                     l->attn_output_b->abs_offset, l->attn_output_b->dim[0], l->attn_output_b->dim[1],
+                     active.low, count, 3) &&
+                 ds41_writer_hook(g, active.block, il, initial_start, count) &&
+                 ds4_gpu_dsv41_quantize(active.block, DS4_N_EMBD, count, DS4_V41_BF16) &&
+                 ds4_gpu_hc_expand_split_tensor(active.after_attn, active.block, active.residual,
+                     active.attn_split, DS4_N_EMBD, DS4_N_HC) &&
+                 ds4_gpu_dsv41_quantize(active.after_attn, DS4_N_EMBD * DS4_N_HC, count, DS4_V41_BF16);
+        }
+
+        /* Post-attention HC mix + FFN norm. */
+        if (ok) {
+            ok = ds4_gpu_dsv41_hc_block_input_rows(active.mix, active.x, active.norm, active.ffn_split,
+                     active.after_attn, active.attn_split, m->map, m->size,
+                     l->hc_ffn_fn->abs_offset, l->hc_ffn_scale->abs_offset,
+                     l->hc_ffn_base->abs_offset, l->ffn_norm->abs_offset,
+                     DS4_N_HC * DS4_N_EMBD, 24u, DS4_N_EMBD, DS4_N_HC,
+                     DS4_N_HC_SINKHORN_ITER, DS4_HC_EPS, DS4_RMS_EPS, count, 24u);
+        }
+
+        /* Router + Shared Expert + Routed MoE (exact MV order, streaming cache). */
+        if (ok) {
+            const uint64_t gate_row = routed_expert_row_bytes(l->ffn_gate_exps);
+            const uint64_t down_row = routed_expert_row_bytes(l->ffn_down_exps);
+            bool mid_f16 = false;
+            ok = ds4_gpu_dsv41_matmul_f32_rows(active.route_logits, m->map, m->size,
+                     l->ffn_gate_inp->abs_offset, DS4_N_EMBD, DS4_N_EXPERT, active.norm, count) &&
+                 ds4_gpu_dsv41_router_rows(active.selected, active.route_weights, active.route_probs,
+                     active.route_logits, m->map, m->size, l->ffn_exp_probs_b->abs_offset,
+                     DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_EXPERT_WEIGHT_SCALE, count) &&
+                 ds4_gpu_dsv41_shared_swiglu(active.shared_mid, active.shared_gate, active.shared_up,
+                     m->map, m->size, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
+                     DS4_N_EMBD, DS4_N_FF_EXP, active.norm, DS4_SWIGLU_CLAMP_EXP, count) &&
+                 ds4_gpu_matmul_q8_0_rows_exact_tensor(active.shared, m->map, m->size,
+                     l->ffn_down_shexp->abs_offset, l->ffn_down_shexp->dim[0], l->ffn_down_shexp->dim[1],
+                     active.shared_mid, count, 2) &&
+                 ds4_gpu_routed_moe_batch_tensor(active.routed, active.gate, active.up, active.mid,
+                     active.experts, m->map, m->size,
+                     l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
+                     l->ffn_gate_exps->type, l->ffn_down_exps->type,
+                     gate_row * DS4_N_FF_EXP, gate_row, down_row * DS4_N_EMBD, down_row,
+                     DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, active.selected, active.route_weights,
+                     DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, active.norm,
+                     il, count, &mid_f16, false) &&
+                 ds4_gpu_add_tensor(active.block, active.routed, active.shared, count * DS4_N_EMBD) &&
+                 ds4_gpu_dsv41_quantize(active.block, DS4_N_EMBD, count, DS4_V41_BF16) &&
+                 ds4_gpu_hc_expand_split_tensor(active.residual, active.block, active.after_attn,
+                     active.ffn_split, DS4_N_EMBD, DS4_N_HC) &&
+                 ds4_gpu_dsv41_quantize(active.residual, DS4_N_EMBD * DS4_N_HC, count, DS4_V41_BF16) &&
+                 ds41_residual_hook(g, active.residual, il, initial_start, count);
+        }
+    }
+
+    if (engram_read) (void)ds4_engram_read_batch_finish(engram_read);
+    if (ok) {
+        ok = ds4_gpu_tensor_copy(g->residual, 0, g->rows_view[count - 1u].residual, 0,
+                                 (uint64_t)DS4_N_HC * DS4_N_EMBD * sizeof(float)) &&
+             ds4_gpu_tensor_copy(g->pre, 0, g->rows_view[count - 1u].ffn_split, 0,
+                                 DS4_N_HC * sizeof(float));
+    }
+    if (ds4_gpu_commands_active() && !ds4_gpu_end_commands()) ok = false;
+    if (!ok) {
+        (void)ds4_gpu_synchronize();
+        g->valid = false;
+    } else {
+        g->pos = initial_start + count;
+        g->history = next_history;
+    }
+#define DS41_EXACT_FREE(name, width) ds4_gpu_tensor_free(active.name);
+    DS41_PREFILL_ROWS(DS41_EXACT_FREE)
+#undef DS41_EXACT_FREE
+    free(engram_host);
+    return ok;
+}
+#endif
+
 static bool ds41_graph_short_prefill(ds41_gpu_graph *g, const ds4_model *m,
                                     const ds4_weights *w, const int *tokens, uint32_t count) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (ds41_metal_short_prefill_supported(g, w)) {
+        return ds41_graph_short_prefill_exact(g, m, w, tokens, count);
+    }
+#endif
     if (!g->valid || count < 2u || count > DS4_TP_BATCH_MAX_ROWS ||
         g->pos > g->ctx || count > g->ctx - g->pos) return false;
     ds41_gpu_graph *graphs[DS4_TP_BATCH_MAX_ROWS];

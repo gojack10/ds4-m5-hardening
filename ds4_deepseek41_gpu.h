@@ -94,6 +94,12 @@ int ds4_gpu_dsv41_rope_bf16(ds4_gpu_tensor *x, uint32_t width, uint32_t heads,
 int ds4_gpu_dsv41_rope_stride(ds4_gpu_tensor *x, uint32_t width, uint32_t heads,
                              uint32_t rows, uint32_t start, uint32_t stride,
                              bool compressed, bool inverse);
+#ifdef __APPLE__
+int ds4_gpu_dsv41_rope_quantize_rows(const ds4_gpu_tensor *x, ds4_gpu_tensor *dst,
+                                     uint64_t dst_offset, uint32_t width, uint32_t heads,
+                                     uint32_t rows, uint32_t start, uint32_t stride,
+                                     bool compressed, ds4_v41_activation_format format);
+#endif
 int ds4_gpu_dsv41_engram_add(ds4_gpu_tensor *residual,
                            const ds4_gpu_tensor *kv,
                            const ds4_gpu_tensor *q_weight,
@@ -262,6 +268,16 @@ int ds4_gpu_dsv41_attention_decode(ds4_gpu_tensor *heads, const void *model_map,
                                    uint32_t raw_start, const ds4_gpu_tensor *comp_cache,
                                    const ds4_gpu_tensor *ids, ds4_gpu_tensor *selected,
                                    uint32_t n_comp, uint32_t attended, uint32_t n_head, uint32_t head_dim);
+#ifdef __APPLE__
+/* Multi-row exact decode attention over contiguous raw_prefill and compressed cache. */
+int ds4_gpu_dsv41_attention_decode_exact_rows(
+        ds4_gpu_tensor *heads, const void *model_map, uint64_t model_size,
+        uint64_t sinks_offset, const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *raw_prefill, uint32_t previous,
+        const ds4_gpu_tensor *comp_cache, const ds4_gpu_tensor *selected_comp,
+        uint32_t start, uint32_t ratio, uint32_t n_rows,
+        uint32_t n_head, uint32_t head_dim, uint32_t top_k);
+#endif
 /* Single-Mac decode: the block input's collapse and norm now, then its hyper-connection weights inside the query
  * projection's dispatch, which also ropes and stores the layer's KV row. 0 when DS4_GPU_V41_DEFERRED_HC is off. */
 int ds4_gpu_dsv41_deferred_collapse(ds4_gpu_tensor *x, ds4_gpu_tensor *norm,

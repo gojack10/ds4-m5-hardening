@@ -4121,6 +4121,152 @@ kernel void kernel_mul_mv_slots6_iq2_xxs_pair_swiglu_f32(
     (void)tiitg;
 }
 
+static inline uint ds4_iq2xxs_sign_bits(uint s7) {
+    return s7 | ((popcount(s7) & 1u) << 7u);
+}
+
+static inline void ds4_iq2xxs_accum8_sram(
+        thread float & acc, float4 y_lo, float4 y_hi, uint64_t grid_u64, uint sign) {
+    const uint2 gw = as_type<uint2>(grid_u64);
+    const uchar4 lo = as_type<uchar4>(gw.x);
+    const uchar4 hi = as_type<uchar4>(gw.y);
+    acc += (y_lo.x * (float)lo.x) * ((sign &   1u) ? -1.f : 1.f);
+    acc += (y_lo.y * (float)lo.y) * ((sign &   2u) ? -1.f : 1.f);
+    acc += (y_lo.z * (float)lo.z) * ((sign &   4u) ? -1.f : 1.f);
+    acc += (y_lo.w * (float)lo.w) * ((sign &   8u) ? -1.f : 1.f);
+    acc += (y_hi.x * (float)hi.x) * ((sign &  16u) ? -1.f : 1.f);
+    acc += (y_hi.y * (float)hi.y) * ((sign &  32u) ? -1.f : 1.f);
+    acc += (y_hi.z * (float)hi.z) * ((sign &  64u) ? -1.f : 1.f);
+    acc += (y_hi.w * (float)hi.w) * ((sign & 128u) ? -1.f : 1.f);
+}
+
+/* Exact-order IQ2_XXS pair + SwiGLU body:
+ * - 2048 B threadgroup SRAM for 256-entry 64-bit grid (avoids divergent constant-cache stalls)
+ * - ALU popcount sign decoding (no ssigns/kmask tables)
+ * - Coalesced float4 activation loads (kept in registers via FOR_UNROLL on l=0..3!)
+ * - Register-only SwiGLU when act.write_clamped == 0 (eliminates dst_gate/dst_up DRAM traffic)
+ * - Preserves exact sequential j=0..7 left-to-right accumulation and 32-lane simd_sum order. */
+static inline void ds4_mul_mv_addr_iq2_xxs_pair_swiglu_exact_body(
+        constant ds4_metal_args_mul_mv_id & args,
+        constant ds4_metal_dsv4_moe_swiglu_weight_args & act,
+        uint64_t gate_addr,
+        uint64_t up_addr,
+        int iid1,
+        int idx,
+        device const char * src1,
+        device       char * dst_gate,
+        device       char * dst_up,
+        device       char * dst_mid,
+        device const char * weights,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+    constexpr int nr0 = N_R0_IQ2_XXS;
+    const int first_row = (tgpig.x * NSG + sgitg) * nr0;
+
+    threadgroup uint64_t *svalues = (threadgroup uint64_t *)shmem;
+    const uint tid = (uint)sgitg * 32u + (uint)tiisg;
+    const uint nthreads = (uint)NSG * 32u;
+    for (uint pos = tid; pos < 256u; pos += nthreads) {
+        svalues[pos] = ds4_metal_iq2xxs_grid[pos];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (first_row >= args.ne0) return;
+
+    const int64_t i11 = idx % args.ne11;
+    const int64_t i12 = iid1;
+    device const block_iq2_xxs *xg = (device const block_iq2_xxs *)(
+        reinterpret_cast<device const char *>(gate_addr) + (uint64_t)first_row * args.nb01);
+    device const block_iq2_xxs *xu = (device const block_iq2_xxs *)(
+        reinterpret_cast<device const char *>(up_addr)   + (uint64_t)first_row * args.nb01);
+    device const float *y = (device const float *)(src1 + i11 * args.nb11 + i12 * args.nb12);
+
+    const int nb32 = (args.ne00 / QK_K) * 8;
+    const int ix = (int)tiisg;
+    device const float *y4 = y + 32 * ix;
+
+    float sumg[nr0] = {0.f};
+    float sumu[nr0] = {0.f};
+
+    for (int ib32 = ix; ib32 < nb32; ib32 += 32) {
+        const float4 y0 = *(device const float4 *)(y4 +  0);
+        const float4 y1 = *(device const float4 *)(y4 +  4);
+        const float4 y2 = *(device const float4 *)(y4 +  8);
+        const float4 y3 = *(device const float4 *)(y4 + 12);
+        const float4 y4v = *(device const float4 *)(y4 + 16);
+        const float4 y5 = *(device const float4 *)(y4 + 20);
+        const float4 y6 = *(device const float4 *)(y4 + 24);
+        const float4 y7 = *(device const float4 *)(y4 + 28);
+
+        const int ibl = ib32 >> 3;
+        const int ib  = ib32 & 7;
+        device const block_iq2_xxs *xgr = xg + ibl;
+        device const block_iq2_xxs *xur = xu + ibl;
+        device const uint16_t *qg = xgr->qs + 4 * ib;
+        device const uint16_t *qu = xur->qs + 4 * ib;
+        device const half *dhg = &xgr->d;
+        device const half *dhu = &xur->d;
+
+        for (short row = 0; row < nr0; ++row) {
+            const uint aux_g  = (uint)qg[0] | ((uint)qg[1] << 16);
+            const uint aux_sg = (uint)qg[2] | ((uint)qg[3] << 16);
+            const uint aux_u  = (uint)qu[0] | ((uint)qu[1] << 16);
+            const uint aux_su = (uint)qu[2] | ((uint)qu[3] << 16);
+            const float dg = (float)dhg[0] * (0.5f + (float)(aux_sg >> 28));
+            const float du = (float)dhu[0] * (0.5f + (float)(aux_su >> 28));
+
+            float sg = 0.0f, su = 0.0f;
+            ds4_iq2xxs_accum8_sram(sg, y0, y1, svalues[aux_g & 0xFFu],          ds4_iq2xxs_sign_bits(aux_sg & 127u));
+            ds4_iq2xxs_accum8_sram(su, y0, y1, svalues[aux_u & 0xFFu],          ds4_iq2xxs_sign_bits(aux_su & 127u));
+            ds4_iq2xxs_accum8_sram(sg, y2, y3, svalues[(aux_g >>  8u) & 0xFFu], ds4_iq2xxs_sign_bits((aux_sg >>  7u) & 127u));
+            ds4_iq2xxs_accum8_sram(su, y2, y3, svalues[(aux_u >>  8u) & 0xFFu], ds4_iq2xxs_sign_bits((aux_su >>  7u) & 127u));
+            ds4_iq2xxs_accum8_sram(sg, y4v, y5, svalues[(aux_g >> 16u) & 0xFFu], ds4_iq2xxs_sign_bits((aux_sg >> 14u) & 127u));
+            ds4_iq2xxs_accum8_sram(su, y4v, y5, svalues[(aux_u >> 16u) & 0xFFu], ds4_iq2xxs_sign_bits((aux_su >> 14u) & 127u));
+            ds4_iq2xxs_accum8_sram(sg, y6, y7, svalues[(aux_g >> 24u) & 0xFFu], ds4_iq2xxs_sign_bits((aux_sg >> 21u) & 127u));
+            ds4_iq2xxs_accum8_sram(su, y6, y7, svalues[(aux_u >> 24u) & 0xFFu], ds4_iq2xxs_sign_bits((aux_su >> 21u) & 127u));
+            sumg[row] += dg * sg;
+            sumu[row] += du * su;
+
+            dhg += args.nb01 / 2;
+            dhu += args.nb01 / 2;
+            qg  += args.nb01 / 2;
+            qu  += args.nb01 / 2;
+        }
+        y4 += 32 * 32;
+    }
+
+    const uint64_t pair_row = (uint64_t)i12 * (uint64_t)args.nei0 + (uint64_t)idx;
+    device float *mid_f32 = (device float *)(dst_mid + pair_row * act.mid_row_stride);
+    const float route_weight = ((device const float *)(weights + pair_row * act.weight_stride))[0];
+    const float c = act.clamp_value;
+
+    float4 rg, ru;
+    for (int row = 0; row < nr0; ++row) {
+        rg[row] = simd_sum(sumg[row]);
+        ru[row] = simd_sum(sumu[row]);
+    }
+    if (tiisg < nr0 && first_row + tiisg < args.ne0) {
+        const uint out_row = first_row + tiisg;
+        float g = rg[tiisg] * 0.25f;
+        float u = ru[tiisg] * 0.25f;
+        if (act.write_clamped != 0) {
+            device float *gate_f32 = (device float *)(dst_gate + (idx * args.ne0 + i12 * args.ne1 * args.ne0) * sizeof(float));
+            device float *up_f32   = (device float *)(dst_up   + (idx * args.ne0 + i12 * args.ne1 * args.ne0) * sizeof(float));
+            gate_f32[out_row] = g;
+            up_f32[out_row]   = u;
+        }
+        if (c > 1.0e-6f) {
+            g = min(g, c);
+            u = clamp(u, -c, c);
+        }
+        const float silu = g / (1.0f + exp(-g));
+        mid_f32[out_row] = silu * u * route_weight;
+    }
+}
+
 kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_f32(
         constant ds4_metal_args_mul_mv_id & args,
         constant ds4_metal_dsv4_moe_swiglu_weight_args & act,
@@ -4138,74 +4284,14 @@ kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_f32(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const int iid1 = tgpig.z / args.nei0;
     const int idx  = tgpig.z % args.nei0;
-
-    tgpig.z = 0;
-
     const int32_t i02 = ((device const int32_t *)(ids + iid1 * args.nbi1))[idx];
-    if (i02 < 0 || i02 >= args.ne02 || i02 >= 384) {
-        return;
-    }
+    if (i02 < 0 || i02 >= args.ne02 || i02 >= 384) return;
     const uint64_t gate_addr = gate_addrs[(uint)i02];
-    const uint64_t up_addr = up_addrs[(uint)i02];
-    if (gate_addr == 0 || up_addr == 0) {
-        return;
-    }
-
-    const int64_t i11 = idx % args.ne11;
-    const int64_t i12 = iid1;
-
-    device const char *src0_gate_cur =
-        reinterpret_cast<device const char *>(gate_addr);
-    device const char *src0_up_cur =
-        reinterpret_cast<device const char *>(up_addr);
-    device const char *src1_cur = src1 + i11 * args.nb11 + i12 * args.nb12;
-
-    device char *dst_gate_cur = dst_gate + (idx * args.ne0 + i12 * args.ne1 * args.ne0) * sizeof(float);
-    device char *dst_up_cur   = dst_up   + (idx * args.ne0 + i12 * args.ne1 * args.ne0) * sizeof(float);
-
-    ds4_metal_args_mul_mv args0 = {
-        args.ne00, args.ne01, 1,
-        args.nb00, args.nb01, args.nb02, args.nb02,
-        args.ne10, 1, 1,
-        args.nb10, args.nb11, args.nb12, args.nb12,
-        args.ne0, 1, args.nr0, 1, 1,
-    };
-
-    kernel_mul_mv_iq2_xxs_pair_f32_impl<N_R0_IQ2_XXS>(
-        args0,
-        src0_gate_cur,
-        src0_up_cur,
-        src1_cur,
-        dst_gate_cur,
-        dst_up_cur,
-        shmem,
-        tgpig,
-        tiisg,
-        sgitg);
-
-    const short NSG = FC_mul_mv_nsg;
-    const int first_row = (tgpig.x * NSG + sgitg) * N_R0_IQ2_XXS;
-    device float *gate_f32 = (device float *)dst_gate_cur;
-    device float *up_f32 = (device float *)dst_up_cur;
-    const uint64_t pair_row = (uint64_t)i12 * (uint64_t)args.nei0 + (uint64_t)idx;
-    device float *mid_f32 = (device float *)(dst_mid + pair_row * act.mid_row_stride);
-    device const float *route_w = (device const float *)(weights + pair_row * act.weight_stride);
-    const float c = act.clamp_value;
-    const float route_weight = route_w[0];
-
-    if (tiisg == 0) {
-        for (int row = 0; row < N_R0_IQ2_XXS && first_row + row < args.ne0; ++row) {
-            const uint out_row = first_row + row;
-            float g = gate_f32[out_row];
-            float u = up_f32[out_row];
-            if (c > 1.0e-6f) {
-                g = min(g, c);
-                u = clamp(u, -c, c);
-            }
-            const float silu = g / (1.0f + exp(-g));
-            mid_f32[out_row] = silu * u * route_weight;
-        }
-    }
+    const uint64_t up_addr   = up_addrs[(uint)i02];
+    if (gate_addr == 0 || up_addr == 0) return;
+    ds4_mul_mv_addr_iq2_xxs_pair_swiglu_exact_body(
+        args, act, gate_addr, up_addr, iid1, idx,
+        src1, dst_gate, dst_up, dst_mid, weights, shmem, tgpig, tiisg, sgitg);
 }
 
 kernel void kernel_mul_mv_addr_iq2_xxs_f32(
@@ -4275,16 +4361,13 @@ kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_f32(
         device const char * weights,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiitg[[thread_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     const int iid1 = tgpig.z / args.nei0;
     const int idx  = tgpig.z % args.nei0;
-    if ((split.active_mask & (1u << (uint)idx)) == 0) {
-        return;
-    }
+    if ((split.active_mask & (1u << (uint)idx)) == 0) return;
+    device const int32_t *picks = (device const int32_t *)(ids + iid1 * args.nbi1);
     if ((split.active_mask & DS4_STREAM_EXPERT_SPLIT_REQUIRE_ALL) != 0) {
-        device const int32_t *picks = (device const int32_t *)(ids + iid1 * args.nbi1);
         for (int slot = 0; slot < args.nei0; slot++) {
             const int32_t pick = picks[slot];
             if (pick < 0 || pick >= args.ne02 || pick >= 384 ||
@@ -4293,80 +4376,14 @@ kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_f32(
             }
         }
     }
-
-    tgpig.z = 0;
-
-    const int32_t i02 = ((device const int32_t *)(ids + iid1 * args.nbi1))[idx];
-    if (i02 < 0 || i02 >= args.ne02 || i02 >= 384) {
-        return;
-    }
+    const int32_t i02 = picks[idx];
+    if (i02 < 0 || i02 >= args.ne02 || i02 >= 384) return;
     const uint64_t gate_addr = gate_addrs[(uint)i02];
-    const uint64_t up_addr = up_addrs[(uint)i02];
-    if (gate_addr == 0 || up_addr == 0) {
-        return;
-    }
-
-    const int64_t i11 = idx % args.ne11;
-    const int64_t i12 = iid1;
-
-    device const char *src0_gate_cur =
-        reinterpret_cast<device const char *>(gate_addr);
-    device const char *src0_up_cur =
-        reinterpret_cast<device const char *>(up_addr);
-    device const char *src1_cur = src1 + i11 * args.nb11 + i12 * args.nb12;
-
-    device char *dst_gate_cur = dst_gate + (idx * args.ne0 + i12 * args.ne1 * args.ne0) * sizeof(float);
-    device char *dst_up_cur   = dst_up   + (idx * args.ne0 + i12 * args.ne1 * args.ne0) * sizeof(float);
-
-    ds4_metal_args_mul_mv args0 = {
-        args.ne00, args.ne01, 1,
-        args.nb00, args.nb01, args.nb02, args.nb02,
-        args.ne10, 1, 1,
-        args.nb10, args.nb11, args.nb12, args.nb12,
-        args.ne0, 1, args.nr0, 1, 1,
-    };
-
-    kernel_mul_mv_iq2_xxs_pair_f32_impl<N_R0_IQ2_XXS>(
-        args0,
-        src0_gate_cur,
-        src0_up_cur,
-        src1_cur,
-        dst_gate_cur,
-        dst_up_cur,
-        shmem,
-        tgpig,
-        tiisg,
-        sgitg);
-
-    const short NSG = FC_mul_mv_nsg;
-    const int first_row = (tgpig.x * NSG + sgitg) * N_R0_IQ2_XXS;
-    device float *gate_f32 = (device float *)dst_gate_cur;
-    device float *up_f32 = (device float *)dst_up_cur;
-    const uint64_t pair_row = (uint64_t)i12 * (uint64_t)args.nei0 + (uint64_t)idx;
-    device float *mid_f32 = (device float *)(dst_mid + pair_row * act.mid_row_stride);
-    device const float *route_w = (device const float *)(weights + pair_row * act.weight_stride);
-    const float c = act.clamp_value;
-    const float route_weight = route_w[0];
-
-    if (tiisg == 0) {
-        for (int row = 0; row < N_R0_IQ2_XXS && first_row + row < args.ne0; ++row) {
-            const uint out_row = first_row + row;
-            float g = gate_f32[out_row];
-            float u = up_f32[out_row];
-            if (c > 1.0e-6f) {
-                g = min(g, c);
-                u = clamp(u, -c, c);
-            }
-            const float silu = g / (1.0f + exp(-g));
-            mid_f32[out_row] = silu * u * route_weight;
-        }
-    }
-
-    (void)tiitg;
-}
-
-static inline uint ds4_iq2xxs_sign_bits(uint s7) {
-    return s7 | ((popcount(s7) & 1u) << 7u);
+    const uint64_t up_addr   = up_addrs[(uint)i02];
+    if (gate_addr == 0 || up_addr == 0) return;
+    ds4_mul_mv_addr_iq2_xxs_pair_swiglu_exact_body(
+        args, act, gate_addr, up_addr, iid1, idx,
+        src1, dst_gate, dst_up, dst_mid, weights, shmem, tgpig, tiisg, sgitg);
 }
 
 static inline float ds4_iq2xxs_dot8(float4 y_lo, float4 y_hi, uint code, uint sign) {
@@ -6647,127 +6664,28 @@ kernel void kernel_mul_mv_slots6_q2_K_sum6_f32(
     (void)tgpig;
 }
 
-kernel void kernel_mul_mv_addr_q2_K_sum6_f32(
+template <short NR0>
+static inline void ds4_mul_mv_addr_q2_K_sum6_exact_body(
         constant ds4_metal_args_mul_mv_id & args,
+        uint active_mask,
+        uint accumulate,
         device const uint64_t * addrs,
         device const char * src1,
         device       char * dst,
         device const char * ids,
-        threadgroup  char * shmem [[threadgroup(0)]],
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiitg[[thread_index_in_threadgroup]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
     const short NSG = FC_mul_mv_nsg;
-    const short nr0 = N_R0_Q2_K;
     const int nb = args.ne00 / QK_K;
-    const int first_row = (tgpig.x * NSG + sgitg) * nr0;
+    const int first_row = (tgpig.x * NSG + sgitg) * NR0;
+    if (first_row >= args.ne0) return;
+
     const uint token = tgpig.y;
     device const char *token_src1 = src1 + (uint64_t)token * args.nb12;
     device const int32_t *token_ids =
         (device const int32_t *)(ids + (uint64_t)token * args.nbi1);
-
-    float sumf[nr0] = {0.f};
-
-    const short ix = tiisg / 8;
-    const short it = tiisg % 8;
-    const short iq = it / 4;
-    const short ir = it % 4;
-    const short is = (8 * ir) / 16;
-
-    for (int expert_slot = 0; expert_slot < 6; expert_slot++) {
-        const int32_t expert = token_ids[expert_slot];
-        if (expert < 0 || expert >= args.ne02 || expert >= 384) {
-            continue;
-        }
-        const uint64_t addr = addrs[(uint)expert];
-        if (addr == 0) {
-            continue;
-        }
-        device const char *src0_cur =
-            reinterpret_cast<device const char *>(addr);
-        device const block_q2_K *x =
-            (device const block_q2_K *)(src0_cur + first_row * args.nb01);
-        device const float *y = (device const float *)(token_src1 + expert_slot * args.nb11);
-        device const float *y4 = y + ix * QK_K + 128 * iq + 8 * ir;
-
-        for (int ib = ix; ib < nb; ib += 4) {
-            float yl[32];
-            float4 sumy = {0.f, 0.f, 0.f, 0.f};
-            for (short i = 0; i < 8; ++i) {
-                yl[i +  0] = y4[i +  0]; sumy[0] += yl[i +  0];
-                yl[i +  8] = y4[i + 32]; sumy[1] += yl[i +  8];
-                yl[i + 16] = y4[i + 64]; sumy[2] += yl[i + 16];
-                yl[i + 24] = y4[i + 96]; sumy[3] += yl[i + 24];
-            }
-
-            device const uint8_t  *sc = (device const uint8_t *)x[ib].scales + 8 * iq + is;
-            device const uint16_t *qs = (device const uint16_t *)x[ib].qs + 16 * iq + 4 * ir;
-            device const half     *dh = &x[ib].d;
-
-            for (short row = 0; row < nr0; row++) {
-                if (first_row + row < args.ne0) {
-                    float4 acc1 = {0.f, 0.f, 0.f, 0.f};
-                    float4 acc2 = {0.f, 0.f, 0.f, 0.f};
-                    for (int i = 0; i < 8; i += 2) {
-                        acc1[0] += yl[i +  0] * (qs[i / 2] & 0x0003);
-                        acc2[0] += yl[i +  1] * (qs[i / 2] & 0x0300);
-                        acc1[1] += yl[i +  8] * (qs[i / 2] & 0x000c);
-                        acc2[1] += yl[i +  9] * (qs[i / 2] & 0x0c00);
-                        acc1[2] += yl[i + 16] * (qs[i / 2] & 0x0030);
-                        acc2[2] += yl[i + 17] * (qs[i / 2] & 0x3000);
-                        acc1[3] += yl[i + 24] * (qs[i / 2] & 0x00c0);
-                        acc2[3] += yl[i + 25] * (qs[i / 2] & 0xc000);
-                    }
-                    float dall = dh[0];
-                    float dmin = dh[1] * 1.f / 16.f;
-                    sumf[row] += dall * ((acc1[0] + 1.f / 256.f * acc2[0]) * (sc[0] & 0xF) * 1.f /  1.f +
-                                         (acc1[1] + 1.f / 256.f * acc2[1]) * (sc[2] & 0xF) * 1.f /  4.f +
-                                         (acc1[2] + 1.f / 256.f * acc2[2]) * (sc[4] & 0xF) * 1.f / 16.f +
-                                         (acc1[3] + 1.f / 256.f * acc2[3]) * (sc[6] & 0xF) * 1.f / 64.f) -
-                                 dmin * (sumy[0] * (sc[0] & 0xF0) + sumy[1] * (sc[2] & 0xF0) +
-                                         sumy[2] * (sc[4] & 0xF0) + sumy[3] * (sc[6] & 0xF0));
-                }
-                qs += args.nb01 / 2;
-                sc += args.nb01;
-                dh += args.nb01 / 2;
-            }
-            y4 += 4 * QK_K;
-        }
-    }
-
-    device float * dst_f32 = (device float *)(dst + (uint64_t)token * args.nb1);
-    for (int row = 0; row < nr0 && first_row + row < args.ne0; row++) {
-        const float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) dst_f32[first_row + row] = sum_all;
-    }
-
-    (void)shmem;
-    (void)tiitg;
-    (void)tgpig;
-}
-
-kernel void kernel_mul_mv_addr_q2_K_sum6_masked_f32(
-        constant ds4_metal_args_mul_mv_id & args,
-        constant ds4_metal_stream_expert_split_args & split,
-        device const uint64_t * addrs,
-        device const char * src1,
-        device       char * dst,
-        device const char * ids,
-        threadgroup  char * shmem [[threadgroup(0)]],
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiitg[[thread_index_in_threadgroup]],
-        ushort tiisg[[thread_index_in_simdgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    const short NSG = FC_mul_mv_nsg;
-    const short nr0 = N_R0_Q2_K;
-    const int nb = args.ne00 / QK_K;
-    const int first_row = (tgpig.x * NSG + sgitg) * nr0;
-    const uint token = tgpig.y;
-    device const char *token_src1 = src1 + (uint64_t)token * args.nb12;
-    device const int32_t *token_ids =
-        (device const int32_t *)(ids + (uint64_t)token * args.nbi1);
-    if ((split.active_mask & DS4_STREAM_EXPERT_SPLIT_REQUIRE_ALL) != 0) {
+    if ((active_mask & DS4_STREAM_EXPERT_SPLIT_REQUIRE_ALL) != 0u) {
         for (int slot = 0; slot < 6; slot++) {
             const int32_t pick = token_ids[slot];
             if (pick < 0 || pick >= args.ne02 || pick >= 384 ||
@@ -6777,32 +6695,29 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_masked_f32(
         }
     }
 
-    float sumf[nr0] = {0.f};
+    float sumf[NR0] = {0.f};
 
-    const short ix = tiisg / 8;
-    const short it = tiisg % 8;
-    const short iq = it / 4;
-    const short ir = it % 4;
-    const short is = (8 * ir) / 16;
+    const short ix = tiisg >> 3;
+    const short it = tiisg & 7;
+    const short iq = it >> 2;
+    const short ir = it & 3;
+    const short is = ir >> 1;
+    const uint  sc_off = (uint)(8 * iq + is);
+    const uint  qs_off = (uint)(16 * iq + 4 * ir);
+    const uint  y_off  = (uint)(ix * QK_K + 128 * iq + 8 * ir);
+    const uint64_t row_off = (uint64_t)first_row * args.nb01;
+    const bool full_rows = (first_row + NR0 <= args.ne0);
 
     for (int expert_slot = 0; expert_slot < 6; expert_slot++) {
-        if ((split.active_mask & (1u << (uint)expert_slot)) == 0) {
-            continue;
-        }
+        if ((active_mask & (1u << (uint)expert_slot)) == 0u) continue;
         const int32_t expert = token_ids[expert_slot];
-        if (expert < 0 || expert >= args.ne02 || expert >= 384) {
-            continue;
-        }
+        if (expert < 0 || expert >= args.ne02 || expert >= 384) continue;
         const uint64_t addr = addrs[(uint)expert];
-        if (addr == 0) {
-            continue;
-        }
-        device const char *src0_cur =
-            reinterpret_cast<device const char *>(addr);
+        if (addr == 0) continue;
+
         device const block_q2_K *x =
-            (device const block_q2_K *)(src0_cur + first_row * args.nb01);
-        device const float *y = (device const float *)(token_src1 + expert_slot * args.nb11);
-        device const float *y4 = y + ix * QK_K + 128 * iq + 8 * ir;
+            (device const block_q2_K *)(reinterpret_cast<device const char *>(addr) + row_off);
+        device const float *y4 = (device const float *)(token_src1 + (uint64_t)expert_slot * args.nb11) + y_off;
 
         for (int ib = ix; ib < nb; ib += 4) {
             float yl[32];
@@ -6814,32 +6729,34 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_masked_f32(
                 yl[i + 24] = y4[i + 96]; sumy[3] += yl[i + 24];
             }
 
-            device const uint8_t  *sc = (device const uint8_t *)x[ib].scales + 8 * iq + is;
-            device const uint16_t *qs = (device const uint16_t *)x[ib].qs + 16 * iq + 4 * ir;
+            device const uint8_t  *sc = (device const uint8_t  *)x[ib].scales + sc_off;
+            device const uint16_t *qs = (device const uint16_t *)x[ib].qs + qs_off;
             device const half     *dh = &x[ib].d;
 
-            for (short row = 0; row < nr0; row++) {
-                if (first_row + row < args.ne0) {
+            for (short row = 0; row < NR0; row++) {
+                if (full_rows || first_row + row < args.ne0) {
                     float4 acc1 = {0.f, 0.f, 0.f, 0.f};
                     float4 acc2 = {0.f, 0.f, 0.f, 0.f};
                     for (int i = 0; i < 8; i += 2) {
-                        acc1[0] += yl[i +  0] * (qs[i / 2] & 0x0003);
-                        acc2[0] += yl[i +  1] * (qs[i / 2] & 0x0300);
-                        acc1[1] += yl[i +  8] * (qs[i / 2] & 0x000c);
-                        acc2[1] += yl[i +  9] * (qs[i / 2] & 0x0c00);
-                        acc1[2] += yl[i + 16] * (qs[i / 2] & 0x0030);
-                        acc2[2] += yl[i + 17] * (qs[i / 2] & 0x3000);
-                        acc1[3] += yl[i + 24] * (qs[i / 2] & 0x00c0);
-                        acc2[3] += yl[i + 25] * (qs[i / 2] & 0xc000);
+                        const uint q = qs[i / 2];
+                        acc1[0] += yl[i +  0] * (q & 0x0003u);
+                        acc2[0] += yl[i +  1] * (q & 0x0300u);
+                        acc1[1] += yl[i +  8] * (q & 0x000cu);
+                        acc2[1] += yl[i +  9] * (q & 0x0c00u);
+                        acc1[2] += yl[i + 16] * (q & 0x0030u);
+                        acc2[2] += yl[i + 17] * (q & 0x3000u);
+                        acc1[3] += yl[i + 24] * (q & 0x00c0u);
+                        acc2[3] += yl[i + 25] * (q & 0xc000u);
                     }
-                    float dall = dh[0];
-                    float dmin = dh[1] * 1.f / 16.f;
-                    sumf[row] += dall * ((acc1[0] + 1.f / 256.f * acc2[0]) * (sc[0] & 0xF) * 1.f /  1.f +
-                                         (acc1[1] + 1.f / 256.f * acc2[1]) * (sc[2] & 0xF) * 1.f /  4.f +
-                                         (acc1[2] + 1.f / 256.f * acc2[2]) * (sc[4] & 0xF) * 1.f / 16.f +
-                                         (acc1[3] + 1.f / 256.f * acc2[3]) * (sc[6] & 0xF) * 1.f / 64.f) -
-                                 dmin * (sumy[0] * (sc[0] & 0xF0) + sumy[1] * (sc[2] & 0xF0) +
-                                         sumy[2] * (sc[4] & 0xF0) + sumy[3] * (sc[6] & 0xF0));
+                    const half2 dh2 = *(device const half2 *)dh;
+                    const float dall = (float)dh2.x;
+                    const float dmin = (float)dh2.y * (1.f / 16.f);
+                    sumf[row] += dall * ((acc1[0] + (1.f / 256.f) * acc2[0]) * (sc[0] & 0xFu) * (1.f /  1.f) +
+                                         (acc1[1] + (1.f / 256.f) * acc2[1]) * (sc[2] & 0xFu) * (1.f /  4.f) +
+                                         (acc1[2] + (1.f / 256.f) * acc2[2]) * (sc[4] & 0xFu) * (1.f / 16.f) +
+                                         (acc1[3] + (1.f / 256.f) * acc2[3]) * (sc[6] & 0xFu) * (1.f / 64.f)) -
+                                 dmin * (sumy[0] * (sc[0] & 0xF0u) + sumy[1] * (sc[2] & 0xF0u) +
+                                         sumy[2] * (sc[4] & 0xF0u) + sumy[3] * (sc[6] & 0xF0u));
                 }
                 qs += args.nb01 / 2;
                 sc += args.nb01;
@@ -6850,21 +6767,46 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_masked_f32(
     }
 
     device float * dst_f32 = (device float *)(dst + (uint64_t)token * args.nb1);
-    for (int row = 0; row < nr0 && first_row + row < args.ne0; row++) {
-        const float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
-            if (split.accumulate) {
-                dst_f32[first_row + row] += sum_all;
-            } else {
-                dst_f32[first_row + row] = sum_all;
+    for (int row = 0; row < NR0; row++) {
+        if (full_rows || first_row + row < args.ne0) {
+            const float sum_all = simd_sum(sumf[row]);
+            if (tiisg == 0) {
+                if (accumulate) {
+                    dst_f32[first_row + row] += sum_all;
+                } else {
+                    dst_f32[first_row + row] = sum_all;
+                }
             }
         }
     }
-
-    (void)shmem;
-    (void)tiitg;
-    (void)tgpig;
 }
+
+kernel void kernel_mul_mv_addr_q2_K_sum6_f32(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const uint64_t * addrs,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    ds4_mul_mv_addr_q2_K_sum6_exact_body<N_R0_Q2_K>(args, 0x3fu, 0u, addrs, src1, dst, ids, tgpig, tiisg, sgitg);
+}
+
+kernel void kernel_mul_mv_addr_q2_K_sum6_masked_f32(
+        constant ds4_metal_args_mul_mv_id & args,
+        constant ds4_metal_stream_expert_split_args & split,
+        device const uint64_t * addrs,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    ds4_mul_mv_addr_q2_K_sum6_exact_body<N_R0_Q2_K>(args, split.active_mask, split.accumulate, addrs, src1, dst, ids, tgpig, tiisg, sgitg);
+}
+
+
 
 // Fast packed-work Q2_K sum6 masked kernel:
 // - Flattens (active_expert, ib) across the 4 lane-groups (ix=0..3), eliminating the

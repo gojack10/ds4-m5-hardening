@@ -72,7 +72,7 @@ kernel void kernel_dsv41_writer_positive_bf16_hc_expand4(
     const float r1 = residual[d + width];
     const float r2 = residual[d + 2u * width];
     const float r3 = residual[d + 3u * width];
-    for (uint dst_hc = 0u; dst_hc < 4u; ++dst_hc) {
+    FOR_UNROLL (uint dst_hc = 0u; dst_hc < 4u; ++dst_hc) {
         float acc = block_v * post[dst_hc];
         acc += comb[dst_hc + 0u] * r0;
         acc += comb[dst_hc + 4u] * r1;

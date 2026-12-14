@@ -729,7 +729,7 @@ void kernel_mul_mv_q8_0_f32_rows_seq_impl(
 // one-row kernel's walk for every activation row, with the weight block
 // dequantized once into registers, and each row then takes the one-row
 // reduction: every result matches kernel_mul_mv_q8_0_f32_impl<NR0>.
-template<short NR0, short NT>
+template<short NR0, short NT, bool ROUND = false, bool ROUND_IN = false>
 void kernel_mul_mv_q8_0_f32_rows_tok_impl(
         constant ds4_metal_args_mul_mv & args,
         device const char * src0,
@@ -748,7 +748,8 @@ void kernel_mul_mv_q8_0_f32_rows_tok_impl(
     const int nt = min((int)NT, args.ne11 - t0);
     device const block_q8_0 * ax[NR0];
     FOR_UNROLL (short row = 0; row < NR0; ++row) {
-        ax[row] = (device const block_q8_0 *) ((device char *) src0 + (uint64_t)(r0 + row)*args.nb01);
+        const int rr = min(r0 + (int)row, args.ne01 - 1);
+        ax[row] = (device const block_q8_0 *) ((device char *) src0 + (uint64_t)rr*args.nb01);
     }
     const short ix = tiisg/(NW/NQ);
     const short il = tiisg%(NW/NQ);
@@ -762,7 +763,7 @@ void kernel_mul_mv_q8_0_f32_rows_tok_impl(
         FOR_UNROLL (short t = 0; t < NT; ++t) {
             device const float * yb = (device const float *) (src1 + (uint64_t)min(t0 + t, args.ne11 - 1)*args.nb11) +
                 ib*QK8_0 + il*NQ;
-            FOR_UNROLL (short i = 0; i < NQ; ++i) yl[t][i] = yb[i];
+            FOR_UNROLL (short i = 0; i < NQ; ++i) yl[t][i] = ROUND_IN ? ds4_bf16_round(yb[i]) : yb[i];
         }
         FOR_UNROLL (short row = 0; row < NR0; ++row) {
             device const int8_t * qs = ax[row][ib].qs + il*NQ;
@@ -780,12 +781,12 @@ void kernel_mul_mv_q8_0_f32_rows_tok_impl(
     }
     for (short t = 0; t < nt; ++t) {
         device float * dst_f32 = (device float *) dst + (uint64_t)(t0 + t)*args.ne0;
-        helper_mv_reduce_and_write<NR0, false>(dst_f32, sumf[t], r0, args.ne01, tiisg, sgitg, shmem);
+        helper_mv_reduce_and_write<NR0, ROUND>(dst_f32, sumf[t], r0, args.ne01, tiisg, sgitg, shmem);
         threadgroup_barrier(mem_flags::mem_threadgroup);   /* the reduce scratch is reused */
     }
 }
 
-#define DS4_MUL_MV_Q8_0_ROWS_TOK(NAME, NR0, NT) \
+#define DS4_MUL_MV_Q8_0_ROWS_TOK(NAME, NR0, NT, ...) \
 [[host_name(#NAME)]] \
 kernel void NAME( \
         constant ds4_metal_args_mul_mv & args, \
@@ -796,9 +797,13 @@ kernel void NAME( \
         uint3  tgpig[[threadgroup_position_in_grid]], \
         ushort tiisg[[thread_index_in_simdgroup]], \
         ushort sgitg[[simdgroup_index_in_threadgroup]]) { \
-    kernel_mul_mv_q8_0_f32_rows_tok_impl<NR0, NT>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); \
+    kernel_mul_mv_q8_0_f32_rows_tok_impl<NR0, NT, ##__VA_ARGS__>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); \
 }
 DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_rows8_tok2, 8, 2)
+DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_rows4_tok4, 4, 4)
+DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_bf16_rows4_tok4, 4, 4, true)
+DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_bf16io_rows4_tok4, 4, 4, true, true)
+DS4_MUL_MV_Q8_0_ROWS_TOK(kernel_mul_mv_q8_0_f32_bf16in_rows4_tok4, 4, 4, false, true)
 #undef DS4_MUL_MV_Q8_0_ROWS_TOK
 
 #define DS4_MUL_MV_Q8_0_ROWS_SEQ(NAME, NR0, ...) \
@@ -817,6 +822,7 @@ kernel void NAME( \
 DS4_MUL_MV_Q8_0_ROWS_SEQ(kernel_mul_mv_q8_0_f32_rows_seq4, 4)
 DS4_MUL_MV_Q8_0_ROWS_SEQ(kernel_mul_mv_q8_0_f32_bf16_rows_seq4, 4, true)
 DS4_MUL_MV_Q8_0_ROWS_SEQ(kernel_mul_mv_q8_0_f32_bf16io_rows_seq4, 4, true, true)
+DS4_MUL_MV_Q8_0_ROWS_SEQ(kernel_mul_mv_q8_0_f32_bf16in_rows_seq4, 4, false, true)
 #undef DS4_MUL_MV_Q8_0_ROWS_SEQ
 
 #define DS4_MUL_MV_Q8_0_HC_ROWS_SEQ(NAME, NR0) \

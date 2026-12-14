@@ -113,6 +113,8 @@ kernel void kernel_dsv41_router_one(
 // replaces the 512-thread 45-barrier bitonic sort with 12 register slots per lane
 // and top_k register-only simd_max / simd_min passes (zero threadgroup barriers).
 // Preserves exact softplus/sqrt math, lowest-index tie-breaking, and quotient rounding.
+// 12 simdgroups (384 threads = 1 expert/thread): parallel exp/log/sqrt, local warp top-k,
+// one single threadgroup barrier, and exact 12-way merge in simdgroup 0.
 kernel void kernel_dsv41_router_one_384(
         constant ds4_metal_args_dsv41_router &args,
         device const float *logits,
@@ -122,64 +124,88 @@ kernel void kernel_dsv41_router_one_384(
         device float *weights,
         threadgroup float *shmem_f32 [[threadgroup(0)]],
         uint2 tg [[threadgroup_position_in_grid]],
-        ushort lane [[thread_index_in_simdgroup]]) {
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     logits += tg.y * 384u;
     probs += tg.y * 384u;
     selected += tg.y * args.top_k;
     weights += tg.y * args.top_k;
 
-    float pr[12];
-    float sc[12];
-    FOR_UNROLL (short k = 0; k < 12; ++k) {
-        const uint col = (uint)k * 32u + (uint)lane;
-        const float x = logits[col];
-        const float ex = exp(x);
-        const float em = min(ex, 0.03125f);
-        const float poly = em * (1.0f - em * (0.5f - em * (1.0f / 3.0f - 0.25f * em)));
-        const float sp = select(select(log(1.0f + ex), poly, ex < 0.03125f), x, x > 20.0f);
-        const float p = sqrt(sp);
-        probs[col] = p;
-        pr[k] = p;
-        sc[k] = args.has_bias ? p + bias[col] : p;
+    const uint col = (uint)sgitg * 32u + (uint)lane;
+    const float x = logits[col];
+    const float ex = exp(x);
+    const float em = min(ex, 0.03125f);
+    const float poly = em * (1.0f - em * (0.5f - em * (1.0f / 3.0f - 0.25f * em)));
+    const float sp = select(select(log(1.0f + ex), poly, ex < 0.03125f), x, x > 20.0f);
+    const float p = sqrt(sp);
+    probs[col] = p;
+    const float sc = args.has_bias ? p + bias[col] : p;
+
+    /* Layout in shmem_f32 (1280 B): sh_s[96], sh_p[96], sh_i[96], quotient[32]. */
+    threadgroup float *sh_s = shmem_f32;
+    threadgroup float *sh_p = sh_s + 96;
+    threadgroup uint  *sh_i = (threadgroup uint *)(sh_p + 96);
+    threadgroup float *sh_q = sh_p + 192;
+
+    bool active = true;
+    for (uint k = 0u; k < args.top_k; ++k) {
+        const float cur_s = active ? sc : -INFINITY;
+        const float smax = simd_max(cur_s);
+        const uint cand = (active && cur_s == smax) ? col : 0xffffffffu;
+        const uint win = simd_min(cand);
+        const float win_p = simd_broadcast(p, (ushort)(win & 31u));
+        if (lane == 0u) {
+            const uint slot = (uint)sgitg * 8u + k;
+            sh_s[slot] = smax;
+            sh_p[slot] = win_p;
+            sh_i[slot] = win;
+        }
+        if (col == win) active = false;
     }
 
-    uint picked_mask = 0u;
-    int32_t sel_idx = 0;
-    float sel_prob = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint pick = 0u; pick < args.top_k; ++pick) {
-        float best_s = -INFINITY;
-        short best_k = -1;
-        FOR_UNROLL (short k = 0; k < 12; ++k) {
-            if ((picked_mask & (1u << (uint)k)) == 0u) {
-                const float s = sc[k];
-                if (best_k < 0 || s > best_s) {
-                    best_s = s;
-                    best_k = k;
+    if (sgitg == 0u) {
+        uint cursor = 0u;
+        float cur_s = (lane < 12u) ? sh_s[(uint)lane * 8u] : -INFINITY;
+        float cur_p = (lane < 12u) ? sh_p[(uint)lane * 8u] : 0.0f;
+        uint  cur_i = (lane < 12u) ? sh_i[(uint)lane * 8u] : 0xffffffffu;
+        int32_t sel_idx = 0;
+        float sel_prob = 0.0f;
+
+        for (uint pick = 0u; pick < args.top_k; ++pick) {
+            const float gmax = simd_max(cur_s);
+            const uint cand = (lane < 12u && cur_s == gmax) ? cur_i : 0xffffffffu;
+            const uint win_idx = simd_min(cand);
+            const ushort win_sg = (ushort)(win_idx >> 5u);
+            const float win_prob = simd_broadcast(cur_p, win_sg);
+            if (lane == win_sg) {
+                cursor += 1u;
+                if (cursor < args.top_k) {
+                    const uint slot = (uint)lane * 8u + cursor;
+                    cur_s = sh_s[slot];
+                    cur_p = sh_p[slot];
+                    cur_i = sh_i[slot];
+                } else {
+                    cur_s = -INFINITY;
+                    cur_p = 0.0f;
+                    cur_i = 0xffffffffu;
                 }
             }
+            if ((uint)lane == pick) {
+                sel_idx = (int32_t)win_idx;
+                sel_prob = win_prob;
+            }
         }
-        const float gmax = simd_max(best_s);
-        const uint cand_idx = (best_k >= 0 && best_s == gmax)
-            ? ((uint)best_k * 32u + (uint)lane) : 0xffffffffu;
-        const uint win_idx = simd_min(cand_idx);
-        const float win_prob = simd_broadcast(best_k >= 0 ? pr[best_k] : 0.0f, (ushort)(win_idx & 31u));
-        if ((uint)lane == (win_idx & 31u)) {
-            picked_mask |= (1u << (win_idx >> 5));
-        }
-        if ((uint)lane == pick) {
-            sel_idx = (int32_t)win_idx;
-            sel_prob = win_prob;
-        }
-    }
 
-    if ((uint)lane < args.top_k) {
-        selected[lane] = sel_idx;
-        const float w = sel_prob;
+        const float w = ((uint)lane < args.top_k) ? sel_prob : 0.0f;
         const float total = clamp(simd_sum(w), 6.103515625e-5f, INFINITY);
-        threadgroup volatile float *quotient = (threadgroup volatile float *)shmem_f32 + lane;
-        *quotient = w / total;
-        weights[lane] = *quotient * args.scale;
+        if ((uint)lane < args.top_k) {
+            selected[lane] = sel_idx;
+            threadgroup volatile float *quotient = (threadgroup volatile float *)sh_q + lane;
+            *quotient = w / total;
+            weights[lane] = *quotient * args.scale;
+        }
     }
 }
 
@@ -285,6 +311,51 @@ kernel void kernel_dsv41_rope_quantize(
         uint group [[threadgroup_position_in_grid]],
         uint lane [[thread_index_in_simdgroup]]) {
     dsv41_rope_quantize_body(args, x, dst, group, lane);
+}
+
+struct ds4_metal_args_dsv41_rope_quantize_rows {
+    uint width, heads, rows, start, stride, inverse, mode;
+    float frequencies[32];
+};
+
+/* Multi-row, multi-head RoPE + block quantization matching dsv41_rope_quantize_body
+ * bit-for-bit (same fast-math division and FMA contraction). Safe in-place (x == dst). */
+kernel void kernel_dsv41_rope_quantize_rows(
+        constant ds4_metal_args_dsv41_rope_quantize_rows &args,
+        device const float *x,
+        device float *dst,
+        uint3 group [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const ulong off = ((ulong)group.z * args.heads + group.y) * args.width;
+    device const float *xr = x + off;
+    device float *dr = dst + off;
+    const uint block = args.mode == 3u ? 16u : 32u;
+    const uint column = group.x * block + lane;
+    const bool valid = lane < block && column < args.width;
+    float value = valid ? xr[column] : 0.0f;
+    const float other = simd_shuffle_xor(value, 1u);
+    const uint rotary = args.width - 64u;
+    if (valid && column >= rotary) {
+        const float theta = float(args.start + group.z * args.stride) * args.frequencies[(column - rotary) >> 1u];
+        const float c = precise::cos(theta);
+        const float s = args.inverse ? -precise::sin(theta) : precise::sin(theta);
+        const float re = (column & 1u) ? other : value;
+        const float im = (column & 1u) ? value : other;
+        value = (column & 1u) ? dsv41_bf16(fma(im, c, re * s)) : dsv41_bf16(fma(re, c, -(im * s)));
+    }
+    value = dsv41_bf16(value);
+    const float amax = simd_max(abs(value));
+    float result = value;
+    if (args.mode == 1u) {
+        const float scale = dsv41_pow2_ceil(max(amax, 1.0e-4f) * (1.0f / 448.0f));
+        result = copysign(dsv4_e4m3fn_dequant(abs(value) / scale), value) * scale;
+    } else if (args.mode == 2u || args.mode == 3u) {
+        const float scale = args.mode == 3u
+            ? dsv4_e4m3fn_dequant(max(amax, 0.01171875f) / 6.0f)
+            : dsv41_pow2_ceil(max(amax, 7.052966104933725e-38f) * (1.0f / 6.0f));
+        result = copysign(dsv4_e2m1fn_dequant(abs(value) / scale), value) * scale;
+    }
+    if (valid) dr[column] = dsv41_bf16(result);
 }
 
 /* The decode indexer query's rope and quantization in one dispatch over every head, in place: dsv41_rope_quantize_body
@@ -987,4 +1058,177 @@ kernel void kernel_dsv41_flash_attn_vec_packed32_reduce_heads(
     }
     ds4_flash_attn_vec_packed8_reduce_f16_512<true>(
         args, q, k, v, mask, sinks, pad, dst, shmem, head, tiisg, sgitg, rope_tab);
+}
+
+struct ds4_metal_args_dsv41_attn_exact_rows {
+    uint start;
+    uint previous;
+    uint ratio;
+    uint n_rows;
+    uint n_head;
+    uint top_k;
+    float scale;
+};
+
+/* Multi-row exact V4.1 decode attention matching ds4_flash_attn_vec_packed8_reduce_f16_512<false>
+ * bit-for-bit for each query row (pos = start + row) with <=13,184 B threadgroup memory
+ * for 2x occupancy. Reads raw_prefill and compressed cache directly without staging. */
+kernel void kernel_dsv41_flash_attn_vec_exact_rows(
+        constant ds4_metal_args_dsv41_attn_exact_rows & args [[buffer(0)]],
+        device const float4 * q           [[buffer(1)]],
+        device const float4 * raw_prefill [[buffer(2)]],
+        device const float4 * comp_cache  [[buffer(3)]],
+        device const int32_t * sel_comp   [[buffer(4)]],
+        device const float  * sinks       [[buffer(5)]],
+        device       float4 * dst         [[buffer(6)]],
+        threadgroup  char   * shmem       [[threadgroup(0)]],
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NW = 32;
+    constexpr short C = 32;
+    constexpr short NSG = 8;
+    constexpr short NWG = 32;
+    constexpr short DK4 = 128;
+
+    const uint head = tgpig.x;
+    const uint row  = tgpig.y;
+    if (head >= args.n_head || row >= args.n_rows) return;
+
+    const uint pos = args.start + row;
+    const uint n_raw = min(pos + 1u, 128u);
+    const uint raw_base = args.previous + row + 1u - n_raw;
+    const uint n_comp_t = args.ratio ? ((pos + 1u) / args.ratio) : 0u;
+    const uint attended_t = min(n_comp_t, args.top_k);
+    const uint n_keys_t = n_raw + attended_t;
+    device const int32_t * sel_row = sel_comp + (uint64_t)row * args.top_k;
+
+    /* 13,184 bytes: weights (4096) + stats (256) + sink_scale (128) + partial_plane 32x17xf4 (8704). */
+    threadgroup float  * weights       = (threadgroup float *)shmem;
+    threadgroup float  * stats         = weights + NWG * C;
+    threadgroup float  * sink_scale    = stats + 2 * NWG;
+    threadgroup float4 * partial_plane = (threadgroup float4 *)(sink_scale + NWG);
+
+    const short lane = (short)tiisg;
+
+    /* Keep Q in registers (4 half4s per lane). */
+    device const float4 * q4 = q + ((uint64_t)row * args.n_head + head) * DK4;
+    half4 qr[4];
+    FOR_UNROLL (short ii = 0; ii < 4; ++ii) {
+        qr[ii] = (half4)q4[lane + ii * NW];
+    }
+
+    for (short iwg = (short)sgitg; iwg < NWG; iwg += NSG) {
+        float S = 0.0f;
+        float M = -FLT_MAX / 2;
+        float out_scale = 1.0f;
+        const uint ic = (uint)iwg * C;
+
+        weights[(uint)iwg * C + (uint)lane] = 0.0f;
+
+        if (ic < n_keys_t) {
+            const uint my_key = ic + (uint)lane;
+            int my_src = INT_MIN;
+            if (my_key < n_raw) {
+                my_src = ~(int)(raw_base + my_key);
+            } else if (my_key < n_keys_t) {
+                my_src = sel_row[my_key - n_raw];
+            }
+
+            float lane_mqk = 0.0f;
+            for (short cc = 0; cc < C; ++cc) {
+                const int src = simd_broadcast(my_src, (ushort)cc);
+                float mqk = 0.0f;
+                if (src != INT_MIN) {
+                    device const float4 * krow = (src < 0)
+                        ? (raw_prefill + (uint64_t)(~src) * DK4)
+                        : (comp_cache + (uint64_t)src * DK4);
+                    FOR_UNROLL (short ii = 0; ii < 4; ++ii) {
+                        mqk += dot((float4)(half4)krow[lane + ii * NW], (float4)qr[ii]);
+                    }
+                }
+                mqk = simd_sum(mqk);
+                if (lane == cc) {
+                    lane_mqk = mqk;
+                }
+            }
+
+            const half m_lane = (my_key < n_keys_t) ? (half)0.0h : (half)(-MAXHALF);
+            const float score = fma(lane_mqk, args.scale, (float)m_lane);
+            const float old_m = M;
+            M = simd_max(max(M, score));
+            const float ms = exp(old_m - M);
+            const float vs = exp(score - M);
+            S = S * ms + simd_sum(vs);
+            weights[(uint)iwg * C + (uint)lane] = vs;
+        }
+
+        if (iwg == 0) {
+            const float old_m = M;
+            const float sink = lane == 0 ? sinks[head] : -FLT_MAX / 2;
+            M = simd_max(max(M, sink));
+            const float ms = exp(old_m - M);
+            const float vs = exp(sink - M);
+            S = S * ms + simd_sum(vs);
+            out_scale = ms;
+        }
+
+        if (lane == 0) {
+            stats[2 * (uint)iwg + 0] = S;
+            stats[2 * (uint)iwg + 1] = M;
+            sink_scale[(uint)iwg] = out_scale;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const short split = lane;
+    float reduce_S = stats[2 * (uint)split + 0];
+    float reduce_M = stats[2 * (uint)split + 1];
+    const float reduce_max = simd_max(reduce_M);
+    const float reduce_ms = exp(reduce_M - reduce_max);
+    reduce_S = simd_sum(reduce_S * reduce_ms);
+    const float reduce_inv = reduce_S == 0.0f ? 0.0f : 1.0f / reduce_S;
+
+    device float4 * dst4 = dst + ((uint64_t)row * args.n_head + head) * DK4;
+    const short sub = lane >> 4;
+    const short col16 = lane & 15;
+
+    for (short hq = 0; hq < 8; ++hq) {
+        const short oc = hq * 16 + col16;
+        FOR_UNROLL (short pair = 0; pair < 2; ++pair) {
+            const short iwg = (short)sgitg + (pair * 2 + sub) * NSG;
+            float4 lo = float4(0.0f);
+            const uint ic = (uint)iwg * C;
+            if (ic < n_keys_t) {
+                threadgroup const float * sw = weights + (uint)iwg * C;
+                const uint lim = min((uint)C, n_keys_t - ic);
+                for (uint cc = 0; cc < lim; ++cc) {
+                    const uint key_idx = ic + cc;
+                    device const float4 * vrow = (key_idx < n_raw)
+                        ? (raw_prefill + (uint64_t)(raw_base + key_idx) * DK4)
+                        : (comp_cache + (uint64_t)sel_row[key_idx - n_raw] * DK4);
+                    lo += float4((half4)vrow[oc]) * float4(sw[cc]);
+                }
+                if (iwg == 0) {
+                    lo *= sink_scale[0];
+                }
+            }
+            partial_plane[(uint)iwg * 17u + (uint)col16] = lo;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (short out_col = (short)sgitg; out_col < 16; out_col += NSG) {
+            const float4 materialized = partial_plane[(uint)lane * 17u + (uint)out_col];
+            const float4 reduced = simd_sum(materialized * reduce_ms);
+            if (lane == 0) {
+                dst4[hq * 16 + out_col] = reduced * reduce_inv;
+            }
+        }
+
+        if (hq < 7) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
 }

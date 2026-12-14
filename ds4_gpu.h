@@ -575,6 +575,12 @@ int ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(
         const int32_t                     *expert_ids,
         const uint32_t                    *expert_priorities,
         uint32_t                           n_experts);
+/* Pre-allocate and mlock free slab slots while GPU work is in flight. */
+void ds4_gpu_stream_expert_cache_prelock_slots(
+        uint32_t target_free,
+        uint32_t max_new,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes);
 #endif
 void ds4_gpu_print_memory_report(const char *label);
 
@@ -962,6 +968,19 @@ int ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(
         uint64_t              out_dim,
         const ds4_gpu_tensor *x,
         uint32_t              n_rows);
+#ifdef __APPLE__
+/* round_bf16: 0=f32, 1=bf16 out, 2=bf16 in+out, 3=bf16 in / f32 out */
+int ds4_gpu_matmul_q8_0_rows_exact_tensor(
+        ds4_gpu_tensor       *out,
+        const void           *model_map,
+        uint64_t              model_size,
+        uint64_t              weight_offset,
+        uint64_t              in_dim,
+        uint64_t              out_dim,
+        const ds4_gpu_tensor *x,
+        uint32_t              n_rows,
+        int                   round_bf16);
+#endif
 int ds4_gpu_matmul_q8_0_pair_decode_rows_exact_tensor(
         ds4_gpu_tensor       *out0,
         ds4_gpu_tensor       *out1,
