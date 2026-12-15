@@ -218,6 +218,11 @@ int ds4_gpu_dsv41_projection_rows(ds4_gpu_tensor *out,
                                  uint64_t weight_offset, uint32_t width,
                                  uint32_t outputs, uint32_t rows,
                                  const ds4_gpu_tensor *in);
+int ds4_gpu_dsv41_projection_rows_bf16(ds4_gpu_tensor *out,
+                                       const void *model_map, uint64_t model_size,
+                                       uint64_t weight_offset, uint32_t width,
+                                       uint32_t outputs, uint32_t rows,
+                                       const ds4_gpu_tensor *in);
 /* The HC mixer projection of one row with its norm fused (0: not fused). */
 int ds4_gpu_dsv41_hc_project(ds4_gpu_tensor *mix, const ds4_gpu_tensor *residual,
                              const void *model_map, uint64_t model_size, uint64_t fn_offset,
@@ -300,6 +305,18 @@ void ds4_gpu_dsv41_stream_ffn_abort(void);
 int ds4_gpu_dsv41_deferred_collapse(ds4_gpu_tensor *x, ds4_gpu_tensor *norm,
         const ds4_gpu_tensor *residual, const ds4_gpu_tensor *pre,
         const void *model_map, uint64_t model_size, uint64_t norm_offset, float eps);
+#ifdef __APPLE__
+int ds4_gpu_dsv41_deferred_collapse_norm_only(ds4_gpu_tensor *x, ds4_gpu_tensor *norm,
+        const void *model_map, uint64_t model_size, uint64_t norm_offset, float eps);
+int ds4_gpu_dsv41_query_deferred_hc_rawlog(ds4_gpu_tensor *q, ds4_gpu_tensor *mix, ds4_gpu_tensor *split,
+        const ds4_gpu_tensor *qr, const ds4_gpu_tensor *residual,
+        const void *model_map, uint64_t model_size, uint64_t q_offset, uint64_t fn_offset,
+        uint64_t scale_offset, uint64_t base_offset, uint32_t pos, bool compressed,
+        uint32_t iters, float hc_eps, float norm_eps, ds4_gpu_tensor *x, ds4_gpu_tensor *norm,
+        const ds4_gpu_tensor *pre, uint64_t norm_offset,
+        const ds4_gpu_tensor *kv, ds4_gpu_tensor *cache, uint64_t cache_offset,
+        ds4_gpu_tensor *raw_log, uint64_t raw_log_offset);
+#endif
 int ds4_gpu_dsv41_query_deferred_hc(ds4_gpu_tensor *q, ds4_gpu_tensor *mix, ds4_gpu_tensor *split,
         const ds4_gpu_tensor *qr, const ds4_gpu_tensor *residual,
         const void *model_map, uint64_t model_size, uint64_t q_offset, uint64_t fn_offset,

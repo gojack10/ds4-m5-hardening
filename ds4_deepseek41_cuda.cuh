@@ -720,6 +720,8 @@ extern "C" int ds4_gpu_dsv41_rope_quantize(const ds4_gpu_tensor *, ds4_gpu_tenso
                                            uint32_t, bool, ds4_v41_activation_format) { return 0; }
 extern "C" int ds4_gpu_dsv41_project_f16_bf16(ds4_gpu_tensor *, const void *, uint64_t, uint64_t, uint32_t,
                                               uint32_t, const ds4_gpu_tensor *) { return 0; }
+extern "C" int ds4_gpu_dsv41_projection_rows_bf16(ds4_gpu_tensor *, const void *, uint64_t, uint64_t,
+                                                  uint32_t, uint32_t, uint32_t, const ds4_gpu_tensor *) { return 0; }
 extern "C" int ds4_gpu_dsv41_attention_decode(ds4_gpu_tensor *, const void *, uint64_t, uint64_t,
                                               const ds4_gpu_tensor *, const ds4_gpu_tensor *, uint32_t, uint32_t,
                                               uint32_t, const ds4_gpu_tensor *, const ds4_gpu_tensor *,

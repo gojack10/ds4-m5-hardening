@@ -3500,6 +3500,58 @@ kernel void kernel_dsv4_attn_out_low_q8_0_f32_rows(
         sgitg);
 }
 
+/* Multi-token L2-friendly exact attention output low projection:
+ * tgpig.x = token tile (8 tokens), tgpig.y = row tile (4 rows), tgpig.z = group.
+ * Matches kernel_dsv4_attn_out_low_q8_0_f32 bit-for-bit with zero stack spills. */
+kernel void kernel_dsv4_attn_out_low_q8_0_f32_rows4_tok8(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int idx = (int)tgpig.z;
+    tgpig.z = 0;
+
+    device const char * src0_cur = src0s + (uint64_t)idx * args.nb02;
+    device const char * src1_cur = src1  + (uint64_t)idx * args.nb11;
+    device       char * dst_cur  = dst   + (uint64_t)idx * (uint64_t)args.ne0 * sizeof(float);
+
+    ds4_metal_args_mul_mv args0 = {
+        /*.ne00 =*/ args.ne00,
+        /*.ne01 =*/ args.ne01,
+        /*.ne02 =*/ 1,
+        /*.nb00 =*/ args.nb00,
+        /*.nb01 =*/ args.nb01,
+        /*.nb02 =*/ args.nb02,
+        /*.nb03 =*/ args.nb02,
+        /*.ne10 =*/ args.ne10,
+        /*.ne11 =*/ args.nei1,
+        /*.ne12 =*/ 1,
+        /*.nb10 =*/ args.nb10,
+        /*.nb11 =*/ args.nb12,
+        /*.nb12 =*/ args.nb12,
+        /*.nb13 =*/ args.nb12,
+        /*.ne0  =*/ args.ne1 * args.ne0,
+        /*.ne1  =*/ args.nei1,
+        /*.nr0  =*/ 4,
+        /*.r2   =*/ 1,
+        /*.r3   =*/ 1,
+    };
+
+    kernel_mul_mv_q8_0_f32_rows_tok_l2_impl<4, 8, thread ds4_metal_args_mul_mv &, false, false>(
+        args0,
+        src0_cur,
+        src1_cur,
+        dst_cur,
+        shmem,
+        tgpig,
+        tiisg,
+        sgitg);
+}
+
 /* DeepSeek V4.1 decode: the heads round to bf16 and take their inverse rope
  * as they load, as the standalone rope pass would have stored them. */
 kernel void kernel_dsv4_attn_out_low_q8_0_f32_rope(
@@ -4353,6 +4405,47 @@ kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_f32(
     ds4_mul_mv_addr_iq2_xxs_pair_swiglu_exact_body(
         args, act, gate_addr, up_addr, iid1, idx,
         src1, dst_gate, dst_up, dst_mid, weights, shmem, tgpig, tiisg, sgitg);
+}
+
+struct ds4_metal_iq2_group_tile {
+    uint32_t expert_id;
+    uint32_t pair_start;
+    uint32_t pair_count;
+};
+
+/* Expert-sorted L2-tiled exact IQ2_XXS pair + SwiGLU kernel:
+ * Calls the proven fastest M5 Max NR0=4 NSG=4 ds4_mul_mv_addr_iq2_xxs_pair_swiglu_exact_body
+ * with tgpig.x = sorted_pair (grouped by expert_id) and tgpig.y = row_group (0..143).
+ * Consecutive threadgroups share the same expert's 42.2 KB 16-row weight strip in L2 cache,
+ * cutting DRAM weight traffic by ~5-10x at warm_640 while preserving 0-ULP exactness. */
+kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_sorted_l2_f32(
+        constant ds4_metal_args_mul_mv_id & args,
+        constant ds4_metal_dsv4_moe_swiglu_weight_args & act,
+        device const uint64_t * gate_addrs,
+        device const uint64_t * up_addrs,
+        device const char * src1,
+        device       char * dst_gate,
+        device       char * dst_up,
+        device       char * dst_mid,
+        device const char * weights,
+        device const uint32_t * sorted_pairs,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const uint32_t packed = sorted_pairs[tgpig.x];
+    const uint32_t pr  = packed >> 9u;
+    const uint32_t eid = packed & 511u;
+    if (eid >= (uint32_t)args.ne02 || eid >= 384u) return;
+    const uint64_t gate_addr = gate_addrs[eid];
+    const uint64_t up_addr   = up_addrs[eid];
+    if (gate_addr == 0 || up_addr == 0) return;
+    const int iid1 = (int)(pr / (uint32_t)args.nei0);
+    const int idx  = (int)(pr % (uint32_t)args.nei0);
+    const uint3 mapped = uint3(tgpig.y, 0u, 0u);
+    ds4_mul_mv_addr_iq2_xxs_pair_swiglu_exact_body(
+        args, act, gate_addr, up_addr, iid1, idx,
+        src1, dst_gate, dst_up, dst_mid, weights, shmem, mapped, tiisg, sgitg);
 }
 
 kernel void kernel_mul_mv_addr_iq2_xxs_f32(
@@ -7280,7 +7373,7 @@ kernel void kernel_mul_mv_slots6_q2_K_sum6_f32(
     (void)tgpig;
 }
 
-template <short NR0>
+template <short NR0, bool PREFIX = false>
 static inline void ds4_mul_mv_addr_q2_K_sum6_exact_body(
         constant ds4_metal_args_mul_mv_id & args,
         uint active_mask,
@@ -7291,7 +7384,8 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_body(
         device const char * ids,
         uint3  tgpig,
         ushort tiisg,
-        ushort sgitg) {
+        ushort sgitg,
+        device float * partial = nullptr) {
     const short NSG = FC_mul_mv_nsg;
     const int nb = args.ne00 / QK_K;
     const int first_row = (tgpig.x * NSG + sgitg) * NR0;
@@ -7301,7 +7395,25 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_body(
     device const char *token_src1 = src1 + (uint64_t)token * args.nb12;
     device const int32_t *token_ids =
         (device const int32_t *)(ids + (uint64_t)token * args.nbi1);
-    if ((active_mask & DS4_STREAM_EXPERT_SPLIT_REQUIRE_ALL) != 0u) {
+    bool save_prefix = false;
+    if (PREFIX && accumulate == 2u) {
+        int first_missing = 6;
+        for (int slot = 0; slot < 6; slot++) {
+            const int32_t pick = token_ids[slot];
+            if (pick < 0 || pick >= args.ne02 || pick >= 384 ||
+                addrs[(uint)pick] == 0) {
+                first_missing = slot;
+                break;
+            }
+        }
+        if (first_missing == 0) return;
+        if (first_missing < 6) {
+            save_prefix = true;
+            active_mask = (1u << (uint)first_missing) - 1u;
+        } else {
+            active_mask = 0x3fu;
+        }
+    } else if ((active_mask & DS4_STREAM_EXPERT_SPLIT_REQUIRE_ALL) != 0u) {
         for (int slot = 0; slot < 6; slot++) {
             const int32_t pick = token_ids[slot];
             if (pick < 0 || pick >= args.ne02 || pick >= 384 ||
@@ -7311,7 +7423,15 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_body(
         }
     }
 
+    const bool full_rows = (first_row + NR0 <= args.ne0);
     float sumf[NR0] = {0.f};
+    if (PREFIX && accumulate == 4u) {
+        for (short row = 0; row < NR0; row++) {
+            if (full_rows || first_row + row < args.ne0) {
+                sumf[row] = partial[(uint)(first_row + row) * 32u + (uint)tiisg];
+            }
+        }
+    }
 
     const short ix = tiisg >> 3;
     const short it = tiisg & 7;
@@ -7322,7 +7442,6 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_body(
     const uint  qs_off = (uint)(16 * iq + 4 * ir);
     const uint  y_off  = (uint)(ix * QK_K + 128 * iq + 8 * ir);
     const uint64_t row_off = (uint64_t)first_row * args.nb01;
-    const bool full_rows = (first_row + NR0 <= args.ne0);
 
     for (int expert_slot = 0; expert_slot < 6; expert_slot++) {
         if ((active_mask & (1u << (uint)expert_slot)) == 0u) continue;
@@ -7382,12 +7501,21 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_body(
         }
     }
 
+    if (PREFIX && save_prefix) {
+        for (int row = 0; row < NR0; row++) {
+            if (full_rows || first_row + row < args.ne0) {
+                partial[(uint)(first_row + row) * 32u + (uint)tiisg] = sumf[row];
+            }
+        }
+        return;
+    }
+
     device float * dst_f32 = (device float *)(dst + (uint64_t)token * args.nb1);
     for (int row = 0; row < NR0; row++) {
         if (full_rows || first_row + row < args.ne0) {
             const float sum_all = simd_sum(sumf[row]);
             if (tiisg == 0) {
-                if (accumulate) {
+                if (accumulate == 1u) {
                     dst_f32[first_row + row] += sum_all;
                 } else {
                     dst_f32[first_row + row] = sum_all;
@@ -7848,6 +7976,27 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_masked_exact_ilp_nr1(
     ds4_mul_mv_addr_q2_K_sum6_exact_ilp_body<1>(args, split.active_mask, split.accumulate, addrs, src1, dst, ids, tgpig, tiisg, sgitg);
 }
 
+/* L2-cached flipped-grid token-sorted exact Q2_K sum6 kernel:
+ * Grid: [n_tokens, row_groups, 1] with NR0=4, NSG=FC_mul_mv_nsg (4) -> 16 rows/TG.
+ * All tokens for one 16-row strip run consecutively, keeping all 384 experts'
+ * 16-row weight slice (~4.64 MB) 100% resident in L2 cache while preserving
+ * ds4_mul_mv_addr_q2_K_sum6_exact_body bit-for-bit. */
+kernel void kernel_mul_mv_addr_q2_K_sum6_l2_f32(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const uint64_t * addrs,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        device const uint32_t * tok_order,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    if ((int)tgpig.x >= args.nei1) return;
+    const uint3 mapped = uint3(tgpig.y, tok_order[tgpig.x], 0u);
+    ds4_mul_mv_addr_q2_K_sum6_exact_body<N_R0_Q2_K>(
+        args, 0x3fu, 0u, addrs, src1, dst, ids, mapped, tiisg, sgitg);
+}
+
 kernel void kernel_mul_mv_addr_q2_K_sum6_masked_f32(
         constant ds4_metal_args_mul_mv_id & args,
         constant ds4_metal_stream_expert_split_args & split,
@@ -7859,6 +8008,25 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_masked_f32(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
     ds4_mul_mv_addr_q2_K_sum6_exact_body<N_R0_Q2_K>(args, split.active_mask, split.accumulate, addrs, src1, dst, ids, tgpig, tiisg, sgitg);
+}
+
+/* 0-ULP resident-prefix overlap for decode run-ahead misses:
+ * - accumulate == 2u (CB #2): if all 6 resident, writes final dst (zero partial traffic);
+ *   if 1 <= first_missing <= 5, runs slots 0..first_missing-1 and saves per-lane sumf to partial.
+ * - accumulate == 4u (CB #3): reloads partial, runs slots active_mask (first_missing..5), writes final dst. */
+kernel void kernel_mul_mv_addr_q2_K_sum6_prefix_f32(
+        constant ds4_metal_args_mul_mv_id & args,
+        constant ds4_metal_stream_expert_split_args & split,
+        device const uint64_t * addrs,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        device float * partial,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    ds4_mul_mv_addr_q2_K_sum6_exact_body<N_R0_Q2_K, true>(
+        args, split.active_mask, split.accumulate, addrs, src1, dst, ids, tgpig, tiisg, sgitg, partial);
 }
 
 

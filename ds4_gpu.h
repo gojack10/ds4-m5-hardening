@@ -2846,6 +2846,16 @@ int ds4_gpu_dsv41_writer_positive_expand4_tensor(
         uint32_t                layer,
         uint32_t                width,
         float                   scale);
+int ds4_gpu_dsv41_writer_positive_expand4_collapse_part_tensor(
+        ds4_gpu_tensor       *out_hc,
+        ds4_gpu_tensor       *collapsed_out,
+        const ds4_gpu_tensor *block_f32,
+        const ds4_gpu_tensor *directions,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *split,
+        uint32_t                layer,
+        uint32_t                width,
+        float                   scale);
 int ds4_gpu_matmul_q8_0_bf16in_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,

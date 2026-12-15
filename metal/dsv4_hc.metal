@@ -1522,6 +1522,108 @@ kernel void kernel_dsv41_hc_block_input(
     dsv41_hc_block_input_body<2>(args, split_args, x, weight, mix, hc_scale, hc_base, split, collapse_dst, norm_weight, norm_dst, pre_w, completion, shmem, tgpig, tiisg, sgitg);
 }
 
+// Mix + Sinkhorn split ONLY (skipping redundant collapse and RMSNorm when
+// ds4_gpu_dsv41_deferred_collapse already produced exact g->x and g->norm).
+// Uses NR0=4 -> only 6 threadgroups (halving 80 KB residual RMS reads and
+// atomic arrivals from 16 -> 6), exact same NSG=8 matvec and Sinkhorn math.
+template<short NR0>
+static inline void dsv41_hc_mix_split_only_body(
+        constant ds4_metal_args_hc_norm_mix & args,
+        constant ds4_metal_args_dsv4_hc_split_weighted_sum_norm & split_args,
+        device const char  * x,
+        device const char  * weight,
+        device       char  * mix,
+        device const float * hc_scale,
+        device const float * hc_base,
+        device       char  * split,
+        device atomic_uint * completion,
+        threadgroup  char  * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const uint groups = ((uint)args.out_dim + (uint)NR0 - 1u) / (uint)NR0;
+    dsv4_hc_rms_norm_mix_body<NR0, true>(args, x, weight, mix, shmem, tgpig, tiisg, sgitg);
+
+    threadgroup float * flag = (threadgroup float *)shmem;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    if (tiisg == 0 && sgitg == 0) {
+        const uint old = atomic_fetch_add_explicit(completion, 1u, memory_order_relaxed);
+        flag[0] = (old + 1u == groups) ? 1.0f : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    if (flag[0] == 0.0f) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    device const float * mixes = (device const float *)mix;
+    device       float * out = (device float *)split;
+    if (tiisg == 0 && sgitg == 0) {
+        const float epsv = split_args.eps;
+        const float pre_scale = hc_scale[0];
+        const float post_scale = hc_scale[1];
+        const float comb_scale = hc_scale[2];
+        const float4 pre_z = dsv41_coherent_load4(mixes) * pre_scale + *((device const float4 *)hc_base);
+        const float4 pre = ds4_hc_sigmoid(pre_z) + epsv;
+        *((device float4 *)out) = pre;
+        const float4 post_z = dsv41_coherent_load4(mixes + 4) * post_scale + *((device const float4 *)(hc_base + 4));
+        *((device float4 *)(out + 4)) = ds4_hc_twice_sigmoid(post_z);
+        float4 r0 = dsv41_coherent_load4(mixes + 8) * comb_scale + *((device const float4 *)(hc_base + 8));
+        float4 r1 = dsv41_coherent_load4(mixes + 12) * comb_scale + *((device const float4 *)(hc_base + 12));
+        float4 r2 = dsv41_coherent_load4(mixes + 16) * comb_scale + *((device const float4 *)(hc_base + 16));
+        float4 r3 = dsv41_coherent_load4(mixes + 20) * comb_scale + *((device const float4 *)(hc_base + 20));
+        const float m0 = max(max(r0.x, r0.y), max(r0.z, r0.w));
+        const float m1 = max(max(r1.x, r1.y), max(r1.z, r1.w));
+        const float m2 = max(max(r2.x, r2.y), max(r2.z, r2.w));
+        const float m3 = max(max(r3.x, r3.y), max(r3.z, r3.w));
+        r0 = exp(r0 - m0);
+        r1 = exp(r1 - m1);
+        r2 = exp(r2 - m2);
+        r3 = exp(r3 - m3);
+        r0 = r0 * (1.0f / (r0.x + r0.y + r0.z + r0.w)) + epsv;
+        r1 = r1 * (1.0f / (r1.x + r1.y + r1.z + r1.w)) + epsv;
+        r2 = r2 * (1.0f / (r2.x + r2.y + r2.z + r2.w)) + epsv;
+        r3 = r3 * (1.0f / (r3.x + r3.y + r3.z + r3.w)) + epsv;
+        float4 col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+        r0 *= col_inv;
+        r1 *= col_inv;
+        r2 *= col_inv;
+        r3 *= col_inv;
+        for (int iter = 1; iter < split_args.sinkhorn_iters; ++iter) {
+            r0 *= 1.0f / (r0.x + r0.y + r0.z + r0.w + epsv);
+            r1 *= 1.0f / (r1.x + r1.y + r1.z + r1.w + epsv);
+            r2 *= 1.0f / (r2.x + r2.y + r2.z + r2.w + epsv);
+            r3 *= 1.0f / (r3.x + r3.y + r3.z + r3.w + epsv);
+            col_inv = 1.0f / (r0 + r1 + r2 + r3 + epsv);
+            r0 *= col_inv;
+            r1 *= col_inv;
+            r2 *= col_inv;
+            r3 *= col_inv;
+        }
+        *((device float4 *)(out + 8)) = r0;
+        *((device float4 *)(out + 12)) = r1;
+        *((device float4 *)(out + 16)) = r2;
+        *((device float4 *)(out + 20)) = r3;
+        atomic_store_explicit(completion, 0u, memory_order_relaxed);
+    }
+}
+
+kernel void kernel_dsv41_hc_mix_split_only_nr4(
+        constant ds4_metal_args_hc_norm_mix & args [[buffer(0)]],
+        constant ds4_metal_args_dsv4_hc_split_weighted_sum_norm & split_args [[buffer(1)]],
+        device const char  * x [[buffer(2)]],
+        device const char  * weight [[buffer(3)]],
+        device       char  * mix [[buffer(4)]],
+        device const float * hc_scale [[buffer(5)]],
+        device const float * hc_base [[buffer(6)]],
+        device       char  * split [[buffer(7)]],
+        device atomic_uint * completion [[buffer(8)]],
+        threadgroup  char  * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    dsv41_hc_mix_split_only_body<4>(args, split_args, x, weight, mix, hc_scale, hc_base, split, completion, shmem, tgpig, tiisg, sgitg);
+}
+
 // M5 specialization: pack two exact NR0=2 HC-mix producer groups into one
 // 512-thread group. Two independent eight-simdgroup clusters retain the
 // matvec reductions while the exact RMS scale is redundantly formed six,

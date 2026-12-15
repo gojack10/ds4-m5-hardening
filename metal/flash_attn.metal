@@ -1479,7 +1479,7 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 // device partial buffer. The host gate fixes the exact F16 512-wide geometry.
 // HEADS (V4.1 decode) writes bf16-rounded, inverse-roped heads matching
 // ds4_flash_attn_vec_reduce_row<true> bit-for-bit.
-template <bool HEADS = false>
+template <bool HEADS = false, short NWG_ACT = 32>
 static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
         constant ds4_metal_args_flash_attn_ext_vec & args,
         device const char * q,
@@ -1497,12 +1497,11 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
     constexpr short NW = 32;
     constexpr short C = 32;
     constexpr short NSG = 8;
-    constexpr short NWG = 32;
+    constexpr short NWG = NWG_ACT;
     constexpr short DK4 = 128;
     constexpr short DV4 = 128;
 
-    /* 13,184 dynamic bytes (<= 16 KiB -> 2 TGs/core on Apple GPU -> all 64 heads in 1 wave):
-     * weights (4096) + stats (256) + sink_scale (128) + 8-pass 32x17xf4 (8704). */
+    /* NWG=32: 13,184 B; NWG=20 (ne11 <= 640): 8,240 B (higher occupancy, zero empty splits). */
     threadgroup float  *weights       = (threadgroup float *)shmem;
     threadgroup float  *stats         = weights + NWG * C;
     threadgroup float  *sink_scale    = stats + 2 * NWG;
@@ -1609,8 +1608,8 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const short split = lane;
-    float reduce_S = stats[2 * (uint)split + 0];
-    float reduce_M = stats[2 * (uint)split + 1];
+    float reduce_S = (split < NWG) ? stats[2 * (uint)split + 0] : 0.0f;
+    float reduce_M = (split < NWG) ? stats[2 * (uint)split + 1] : (-FLT_MAX / 2);
     const float reduce_max = simd_max(reduce_M);
     const float reduce_ms = exp(reduce_M - reduce_max);
     reduce_S = simd_sum(reduce_S * reduce_ms);
@@ -1627,6 +1626,7 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
         const short oc = hq * 16 + col16;
         FOR_UNROLL (short pair = 0; pair < 2; ++pair) {
             const short iwg = (short)sgitg + (pair * 2 + sub) * NSG;
+            if (iwg >= NWG) continue;
             float4 lo = float4(0.0f);
             const int ic_original = (int)iwg * C;
             if (ic_original < args.ne11) {
@@ -1657,8 +1657,8 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (short out_col = (short)sgitg; out_col < 16; out_col += NSG) {
-            const float4 materialized =
-                partial_plane[(uint)lane * 17u + (uint)out_col];
+            const float4 materialized = (lane < NWG)
+                ? partial_plane[(uint)lane * 17u + (uint)out_col] : float4(0.0f);
             const float4 reduced = simd_sum(materialized * reduce_ms);
             if (lane == 0) {
                 const short i = hq * 16 + out_col;
