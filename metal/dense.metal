@@ -512,6 +512,52 @@ void kernel_mul_mv_q8_0_f32_impl(
  * All physical groups then execute the last K tile, without a cross-group
  * barrier. */
 template<short NB, bool ROUND_IN>
+static inline float2 ds4_q8_short_value2(
+        constant ds4_metal_args_mul_mv &args,
+        device const char *weights, device const char *input,
+        uint row0, ushort lane) {
+    device const block_q8_0 *w0 = (device const block_q8_0 *)(weights + (uint64_t)row0 * args.nb01);
+    device const block_q8_0 *w1 = (device const block_q8_0 *)(weights + (uint64_t)(row0 + 1u) * args.nb01);
+    device const float *x = (device const float *)input;
+    const short ix = lane / 4, il = lane % 4;
+    float p0[4] = {0.f, 0.f, 0.f, 0.f};
+    float p1[4] = {0.f, 0.f, 0.f, 0.f};
+    FOR_UNROLL (short tile = 0; tile < NB / 8; ++tile) {
+        const short ib = tile * 8 + ix;
+        const uint x_off = (uint)(ib * 32 + il * 8);
+        float4 yl0 = *(device const float4 *)(x + x_off);
+        float4 yl1 = *(device const float4 *)(x + x_off + 4u);
+        if (ROUND_IN) {
+            yl0 = float4(ds4_bf16_round(yl0.x), ds4_bf16_round(yl0.y),
+                         ds4_bf16_round(yl0.z), ds4_bf16_round(yl0.w));
+            yl1 = float4(ds4_bf16_round(yl1.x), ds4_bf16_round(yl1.y),
+                         ds4_bf16_round(yl1.z), ds4_bf16_round(yl1.w));
+        }
+        const packed_char4 q0a = *(device const packed_char4 *)(w0[ib].qs + il * 8);
+        const packed_char4 q0b = *(device const packed_char4 *)(w0[ib].qs + il * 8 + 4);
+        const half d0 = w0[ib].d;
+        const packed_char4 q1a = *(device const packed_char4 *)(w1[ib].qs + il * 8);
+        const packed_char4 q1b = *(device const packed_char4 *)(w1[ib].qs + il * 8 + 4);
+        const half d1 = w1[ib].d;
+        float s0 = 0.f;
+        s0 += q0a.x * yl0.x; s0 += q0a.y * yl0.y; s0 += q0a.z * yl0.z; s0 += q0a.w * yl0.w;
+        s0 += q0b.x * yl1.x; s0 += q0b.y * yl1.y; s0 += q0b.z * yl1.z; s0 += q0b.w * yl1.w;
+        p0[tile % 4] += s0 * d0;
+        float s1 = 0.f;
+        s1 += q1a.x * yl0.x; s1 += q1a.y * yl0.y; s1 += q1a.z * yl0.z; s1 += q1a.w * yl0.w;
+        s1 += q1b.x * yl1.x; s1 += q1b.y * yl1.y; s1 += q1b.z * yl1.z; s1 += q1b.w * yl1.w;
+        p1[tile % 4] += s1 * d1;
+    }
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        p0[i] = simd_sum(p0[i]);
+        p1[i] = simd_sum(p1[i]);
+    }
+    const float v0 = simd_sum(lane < 4 ? p0[lane] : 0.f);
+    const float v1 = simd_sum(lane < 4 ? p1[lane] : 0.f);
+    return float2(ds4_bf16_round(v0), ds4_bf16_round(v1));
+}
+
+template<short NB, bool ROUND_IN>
 static inline float ds4_q8_short_value(
         constant ds4_metal_args_mul_mv &args,
         device const char *weights, device const char *input,
@@ -1004,6 +1050,45 @@ kernel void kernel_mul_mv_q8_0_f32_bf16io_hc_expand4_static(
 /* Shared-expert down + routed add + HC expand4 at V4.1 shape (2304 -> 5120, nb=72 = 9*8).
  * One physical simdgroup owns one full output row via ds4_q8_short_value<72, true>,
  * removing the 75% idle SIMD waste on the 9th K-tile and both threadgroup barriers. */
+[[host_name("kernel_mul_mv_q8_0_f32_bf16io_hc_expand4_k72_nr2")]]
+kernel void kernel_mul_mv_q8_0_f32_bf16io_hc_expand4_k72_nr2(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        constant ds4_metal_args_mv_hc_expand4 & hc,
+        device const float * add,
+        device const float * residual,
+        device const float * post,
+        device const float * comb,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    (void)hc;
+    const uint d0 = (tgpig.x * 4u + (uint)sgitg) * 2u;
+    if (d0 >= 5120u) return;
+    const float2 bv = ds4_q8_short_value2<72, true>(args, src0, src1, d0, tiisg);
+    if (tiisg == 0) {
+        device float * dst_f32 = (device float *) dst;
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint d = d0 + r;
+            const float block_v = ds4_bf16_round(bv[r] + add[d]);
+            const float r0v = residual[d];
+            const float r1v = residual[d + 5120u];
+            const float r2v = residual[d + 10240u];
+            const float r3v = residual[d + 15360u];
+            for (uint dst_hc = 0u; dst_hc < 4u; ++dst_hc) {
+                float acc = block_v * post[dst_hc];
+                acc += comb[dst_hc + 0u] * r0v;
+                acc += comb[dst_hc + 4u] * r1v;
+                acc += comb[dst_hc + 8u] * r2v;
+                acc += comb[dst_hc + 12u] * r3v;
+                dst_f32[d + dst_hc * 5120u] = ds4_bf16_round(acc);
+            }
+        }
+    }
+}
+
 [[host_name("kernel_mul_mv_q8_0_f32_bf16io_hc_expand4_k72")]]
 kernel void kernel_mul_mv_q8_0_f32_bf16io_hc_expand4_k72(
         constant ds4_metal_args_mul_mv & args,

@@ -967,6 +967,48 @@ kernel void kernel_dsv41_deferred_collapse_norm(
     if (gid == 0) atomic_store_explicit(counter, 0u, memory_order_relaxed);
 }
 
+kernel void kernel_dsv41_query_deferred_hc_nr2(
+        constant ds4_metal_args_hc_norm_mix &hc [[buffer(0)]],
+        constant ds4_metal_args_dsv4_hc_split_weighted_sum_norm &split_args [[buffer(1)]],
+        device const char *residual [[buffer(2)]], device const char *hc_weight [[buffer(3)]],
+        device char *mix [[buffer(4)]], device const float *scale [[buffer(5)]],
+        device const float *base [[buffer(6)]], device char *split [[buffer(7)]],
+        device atomic_uint *completion [[buffer(8)]],
+        constant ds4_metal_args_mul_mv &mv [[buffer(9)]],
+        device const char *weight [[buffer(10)]], device const char *x [[buffer(11)]],
+        device float *q [[buffer(12)]], constant ds4_metal_args_mv_rope &rope [[buffer(13)]],
+        device char *collapsed [[buffer(14)]], device const char *norm_weight [[buffer(15)]],
+        device char *norm [[buffer(16)]], device const float *pre [[buffer(17)]],
+        constant ds4_metal_args_dsv41_rope_quantize &kv_args [[buffer(18)]],
+        device const float *kv [[buffer(19)]], device float *cache [[buffer(20)]],
+        threadgroup char *shmem [[threadgroup(0)]], uint3 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
+    if (group.x < 16u) {
+        dsv41_hc_block_input_body<2>(hc, split_args, residual, hc_weight, mix,
+            scale, base, split, collapsed, norm_weight, norm, pre, completion, shmem,
+            group, lane, simd);
+        return;
+    }
+    if (group.x < 18u) {
+        dsv41_rope_quantize_body(kv_args, kv, cache, (group.x - 16u) * 8u + simd, lane);
+        return;
+    }
+    const uint tile = group.x - 18u;
+    const uint row = (tile * 8u + simd) * 2u;
+    const float2 vals = ds4_q8_short_value2<40, false>(mv, weight, x, row, lane);
+    if (lane == 0) {
+        const uint col = row % rope.width;
+        const float re = vals.x, im = vals.y;
+        if (col >= rope.width - 64u) {
+            const float theta = float(rope.start) * rope.frequencies[(col - (rope.width - 64u)) >> 1u];
+            const float c = precise::cos(theta);
+            const float sn = precise::sin(theta);
+            q[row] = ds4_bf16_round(fma(re, c, -(im * sn)));
+            q[row + 1u] = ds4_bf16_round(fma(im, c, re * sn));
+        } else { q[row] = re; q[row + 1u] = im; }
+    }
+}
+
 kernel void kernel_dsv41_query_deferred_hc(
         constant ds4_metal_args_hc_norm_mix &hc [[buffer(0)]],
         constant ds4_metal_args_dsv4_hc_split_weighted_sum_norm &split_args [[buffer(1)]],

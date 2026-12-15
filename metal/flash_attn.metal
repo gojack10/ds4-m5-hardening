@@ -1501,8 +1501,8 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
     constexpr short DK4 = 128;
     constexpr short DV4 = 128;
 
-    /* 21,376 dynamic bytes: Q in registers (4 half4/lane), score/mask in registers,
-     * no volatile, weights (4096) + stats (256) + sink_scale (128) + 4-quadrant 32x33xf4 (16896). */
+    /* 13,184 dynamic bytes (<= 16 KiB -> 2 TGs/core on Apple GPU -> all 64 heads in 1 wave):
+     * weights (4096) + stats (256) + sink_scale (128) + 8-pass 32x17xf4 (8704). */
     threadgroup float  *weights       = (threadgroup float *)shmem;
     threadgroup float  *stats         = weights + NWG * C;
     threadgroup float  *sink_scale    = stats + 2 * NWG;
@@ -1548,15 +1548,23 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
                     (device const half4 *)(k_block + (uint64_t)ic * args.nb11) + lane;
 
                 float lane_mqk = 0.0f;
-                for (short cc = 0; cc < C; ++cc) {
-                    float mqk = 0.0f;
+                for (short cc = 0; cc < C; cc += 4) {
+                    float mqk0 = 0.0f, mqk1 = 0.0f, mqk2 = 0.0f, mqk3 = 0.0f;
                     FOR_UNROLL (short ii = 0; ii < 4; ++ii) {
-                        mqk += dot((float4)pk4[cc * DK4 + ii * NW], (float4)qr[ii]);
+                        const float4 qf = (float4)qr[ii];
+                        mqk0 += dot((float4)pk4[(cc + 0) * DK4 + ii * NW], qf);
+                        mqk1 += dot((float4)pk4[(cc + 1) * DK4 + ii * NW], qf);
+                        mqk2 += dot((float4)pk4[(cc + 2) * DK4 + ii * NW], qf);
+                        mqk3 += dot((float4)pk4[(cc + 3) * DK4 + ii * NW], qf);
                     }
-                    mqk = simd_sum(mqk);
-                    if (lane == cc) {
-                        lane_mqk = mqk;
-                    }
+                    mqk0 = simd_sum(mqk0);
+                    mqk1 = simd_sum(mqk1);
+                    mqk2 = simd_sum(mqk2);
+                    mqk3 = simd_sum(mqk3);
+                    if (lane == cc + 0) lane_mqk = mqk0;
+                    else if (lane == cc + 1) lane_mqk = mqk1;
+                    else if (lane == cc + 2) lane_mqk = mqk2;
+                    else if (lane == cc + 3) lane_mqk = mqk3;
                 }
 
                 const float score = fma(lane_mqk, args.scale, (float)m_lane);
@@ -1612,9 +1620,13 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
     device float4 *dst4 =
         (device float4 *)(dst + (uint64_t)head * 512u * sizeof(float));
 
-    for (short q = 0; q < 4; ++q) {
-        const short oc = q * NW + lane;
-        for (short iwg = (short)sgitg; iwg < NWG; iwg += NSG) {
+    const short sub = lane >> 4;
+    const short col16 = lane & 15;
+
+    for (short hq = 0; hq < 8; ++hq) {
+        const short oc = hq * 16 + col16;
+        FOR_UNROLL (short pair = 0; pair < 2; ++pair) {
+            const short iwg = (short)sgitg + (pair * 2 + sub) * NSG;
             float4 lo = float4(0.0f);
             const int ic_original = (int)iwg * C;
             if (ic_original < args.ne11) {
@@ -1639,17 +1651,17 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
                     lo *= sink_scale[0];
                 }
             }
-            partial_plane[(uint)iwg * 33u + (uint)lane] = lo;
+            partial_plane[(uint)iwg * 17u + (uint)col16] = lo;
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (short out_col = (short)sgitg; out_col < NW; out_col += NSG) {
+        for (short out_col = (short)sgitg; out_col < 16; out_col += NSG) {
             const float4 materialized =
-                partial_plane[(uint)lane * 33u + (uint)out_col];
+                partial_plane[(uint)lane * 17u + (uint)out_col];
             const float4 reduced = simd_sum(materialized * reduce_ms);
             if (lane == 0) {
-                const short i = q * NW + out_col;
+                const short i = hq * 16 + out_col;
                 if (!HEADS) {
                     dst4[i] = reduced * reduce_inv;
                 } else {
@@ -1672,7 +1684,7 @@ static inline void ds4_flash_attn_vec_packed8_reduce_f16_512(
             }
         }
 
-        if (q < 3) {
+        if (hq < 7) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
