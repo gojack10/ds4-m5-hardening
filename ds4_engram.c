@@ -172,6 +172,38 @@ static void init_engram_bf16(void) {
     }
 }
 
+static bool read_span(int fd, uint64_t offset, uint8_t *buf, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, buf + done, len - done, (off_t)(offset + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n == 0) errno = EIO;
+            return false;
+        }
+        done += (size_t)n;
+    }
+    return true;
+}
+
+static inline bool decode_engram_row(const uint8_t raw[DS4_ENGRAM_ROW_BYTES], float *out) {
+    uint32_t *dst32 = (uint32_t *)out;
+    for (int g = 0; g < DS4_ENGRAM_DIM / 32; g++) {
+        const uint16_t *lut = engram_bf16[raw[DS4_ENGRAM_DIM + g]];
+        const uint8_t *src = raw + g * 32;
+        uint32_t *d = dst32 + g * 32;
+        for (int k = 0; k < 32; k++) {
+            const uint16_t value = lut[src[k]];
+            if (value == UINT16_MAX) {
+                errno = EDOM;
+                return false;
+            }
+            d[k] = (uint32_t)value << 16;
+        }
+    }
+    return true;
+}
+
 bool ds4_engram_read(const ds4_engram_table *t, const uint32_t *rows,
                      size_t count, float *out) {
     if (!t || t->fd < 0 || (count && (!rows || !out)) ||
@@ -189,15 +221,7 @@ bool ds4_engram_read(const ds4_engram_table *t, const uint32_t *rows,
     uint8_t raw[DS4_ENGRAM_ROW_BYTES];
     for (size_t i = 0; i < count; i++) {
         if (!read_row(t->fd, t->offset + (uint64_t)rows[i] * sizeof(raw), raw)) return false;
-        for (int j = 0; j < DS4_ENGRAM_DIM; j++) {
-            const uint16_t value = engram_bf16[raw[DS4_ENGRAM_DIM + j / 32]][raw[j]];
-            if (value == UINT16_MAX) {
-                errno = EDOM;
-                return false;
-            }
-            const uint32_t bits = (uint32_t)value << 16;
-            memcpy(out + i * DS4_ENGRAM_DIM + j, &bits, sizeof(bits));
-        }
+        if (!decode_engram_row(raw, out + i * DS4_ENGRAM_DIM)) return false;
     }
     return true;
 }
@@ -211,38 +235,85 @@ static int request_order(const void *a, const void *b) {
     return (x->row > y->row) - (x->row < y->row);
 }
 
-enum { ENGRAM_READERS = 16 };
 #ifdef __APPLE__
-enum { ENGRAM_PARALLEL_MIN_ROWS = 8 };
+enum { ENGRAM_READERS = 64, ENGRAM_PARALLEL_MIN_ROWS = 8 };
 #else
 /* Unlike dispatch's shared pool, this path creates threads for each batch. */
-enum { ENGRAM_PARALLEL_MIN_ROWS = 256 };
+enum { ENGRAM_READERS = 16, ENGRAM_PARALLEL_MIN_ROWS = 256 };
 #endif
 
 typedef struct {
     const ds4_engram_table *table;
     const engram_request *request;
     float *out;
-    size_t count, readers;
+    size_t count, readers, chunk;
+    _Atomic size_t next_idx;
+    _Atomic bool failed;
     int error[ENGRAM_READERS];
 } engram_batch;
 
 static void read_batch_part(void *context, size_t part) {
     engram_batch *batch = context;
     const engram_request *request = batch->request;
-    const size_t begin = batch->count * part / batch->readers;
-    const size_t end = batch->count * (part + 1) / batch->readers;
-    const float *previous = NULL;
-    for (size_t i = begin; i < end; i++) {
-        float *dst = batch->out + (size_t)request[i].output * DS4_ENGRAM_DIM;
-        if (i > begin && request[i].row == request[i - 1].row) {
-            memcpy(dst, previous, DS4_ENGRAM_DIM * sizeof(*dst));
-        } else {
-            if (!ds4_engram_read(batch->table, &request[i].row, 1, dst)) {
+    const ds4_engram_table *table = batch->table;
+    const size_t count = batch->count;
+    const size_t chunk = batch->chunk;
+    enum { MAX_COALESCE_GAP = 61, BUF_BYTES = (MAX_COALESCE_GAP + 1) * DS4_ENGRAM_ROW_BYTES };
+    uint8_t buf[BUF_BYTES];
+
+    for (;;) {
+        if (atomic_load_explicit(&batch->failed, memory_order_relaxed)) return;
+        const size_t raw_begin = atomic_fetch_add_explicit(&batch->next_idx, chunk, memory_order_relaxed);
+        if (raw_begin >= count) break;
+        const size_t raw_end = raw_begin + chunk < count ? raw_begin + chunk : count;
+
+        size_t begin = raw_begin;
+        if (begin > 0) {
+            const uint32_t prev_row = request[begin - 1].row;
+            while (begin < count && request[begin].row == prev_row) begin++;
+        }
+        if (begin >= raw_end) continue;
+        size_t end = raw_end;
+        if (end < count) {
+            const uint32_t last_row = request[end - 1].row;
+            while (end < count && request[end].row == last_row) end++;
+        }
+
+        size_t i = begin;
+        while (i < end) {
+            const uint32_t start_row = request[i].row;
+            /* Coalesce nearby sorted rows within a single <=16 KiB NVMe read. */
+            size_t j = i + 1;
+            while (j < end && request[j].row - start_row <= MAX_COALESCE_GAP) {
+                j++;
+            }
+            const uint32_t end_row = request[j - 1].row;
+            const size_t span_bytes = (size_t)(end_row - start_row + 1u) * DS4_ENGRAM_ROW_BYTES;
+            if (!read_span(table->fd, table->offset + (uint64_t)start_row * DS4_ENGRAM_ROW_BYTES,
+                           buf, span_bytes)) {
                 batch->error[part] = errno ? errno : EIO;
+                atomic_store_explicit(&batch->failed, true, memory_order_relaxed);
                 return;
             }
-            previous = dst;
+            const float *prev_dst = NULL;
+            uint32_t prev_r = UINT32_MAX;
+            for (size_t k = i; k < j; k++) {
+                float *dst = batch->out + (size_t)request[k].output * DS4_ENGRAM_DIM;
+                const uint32_t r = request[k].row;
+                if (prev_dst && r == prev_r) {
+                    memcpy(dst, prev_dst, DS4_ENGRAM_DIM * sizeof(*dst));
+                } else {
+                    const uint8_t *raw = buf + (size_t)(r - start_row) * DS4_ENGRAM_ROW_BYTES;
+                    if (!decode_engram_row(raw, dst)) {
+                        batch->error[part] = errno ? errno : EDOM;
+                        atomic_store_explicit(&batch->failed, true, memory_order_relaxed);
+                        return;
+                    }
+                    prev_dst = dst;
+                    prev_r = r;
+                }
+            }
+            i = j;
         }
     }
 }
@@ -277,11 +348,18 @@ bool ds4_engram_read_batch(const ds4_engram_table *t, const uint32_t *rows,
         }
     }
     if (!tokens) return true;
-    enum { BATCH_TOKENS = 2048 };
+    pthread_once(&engram_bf16_once, init_engram_bf16);
+    enum { BATCH_TOKENS = 4096 };
     const size_t cap = tokens < BATCH_TOKENS ? tokens : BATCH_TOKENS;
     engram_request *request = malloc(cap * DS4_ENGRAM_COLS * sizeof(*request));
     if (!request) return false;
     bool ok = true;
+    size_t max_readers = ENGRAM_READERS;
+    const char *env_r = getenv("DS4_ENGRAM_READERS");
+    if (env_r && env_r[0]) {
+        unsigned long v = strtoul(env_r, NULL, 10);
+        if (v >= 1 && v <= ENGRAM_READERS) max_readers = (size_t)v;
+    }
     for (size_t start = 0; ok && start < tokens; start += cap) {
         const size_t n = tokens - start < cap ? tokens - start : cap;
         const size_t count = n * DS4_ENGRAM_COLS;
@@ -292,15 +370,18 @@ bool ds4_engram_read_batch(const ds4_engram_table *t, const uint32_t *rows,
             };
         }
         qsort(request, count, sizeof(*request), request_order);
+        const size_t chunk = count <= 256 ? 1 : (count <= 2048 ? 16 : 64);
         engram_batch batch = {.table = t, .request = request, .count = count,
-            .out = out + start * DS4_ENGRAM_COLS * DS4_ENGRAM_DIM, .readers = 1};
+            .out = out + start * DS4_ENGRAM_COLS * DS4_ENGRAM_DIM, .readers = 1, .chunk = chunk};
+        atomic_init(&batch.next_idx, 0);
+        atomic_init(&batch.failed, false);
         /* Fixed concurrency hides random-read latency without caching the table.
          * Each worker owns disjoint output rows; all finish before GPU use. */
         if (count >= ENGRAM_PARALLEL_MIN_ROWS) {
-            batch.readers = count < ENGRAM_READERS ? count : ENGRAM_READERS;
+            batch.readers = count < max_readers ? count : max_readers;
 #ifdef __APPLE__
             dispatch_apply_f(batch.readers,
-                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &batch, read_batch_part);
+                dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &batch, read_batch_part);
 #else
             pthread_t threads[ENGRAM_READERS - 1];
             engram_reader readers[ENGRAM_READERS - 1];
@@ -318,8 +399,9 @@ bool ds4_engram_read_batch(const ds4_engram_table *t, const uint32_t *rows,
             for (size_t part = 0; part < started; part++)
                 if (pthread_join(threads[part], NULL)) abort();
 #endif
-        } else
-        read_batch_part(&batch, 0);
+        } else {
+            read_batch_part(&batch, 0);
+        }
         for (size_t i = 0; i < batch.readers; i++) {
             if (batch.error[i]) {
                 errno = batch.error[i];
@@ -369,7 +451,7 @@ ds4_engram_prefetch *ds4_engram_read_batch_start(const ds4_engram_table *table, 
     *p = (ds4_engram_prefetch){.table = table, .rows = rows, .tokens = tokens, .stride = stride, .out = out};
 #ifdef __APPLE__
     p->group = dispatch_group_create();
-    dispatch_group_async_f(p->group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), p, prefetch_run);
+    dispatch_group_async_f(p->group, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), p, prefetch_run);
 #else
     p->threaded = pthread_create(&p->thread, NULL, prefetch_thread, p) == 0;
     if (!p->threaded) prefetch_run(p);

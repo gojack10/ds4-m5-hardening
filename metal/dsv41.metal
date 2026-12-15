@@ -45,6 +45,7 @@ kernel void kernel_dsv41_bf16_linear(
 struct ds4_metal_args_dsv41_router {
     uint n_expert, top_k, has_bias;
     float scale;
+    uint seq_value;
 };
 
 // One-token router for up to 1024 experts in one dispatch: the softplus/sqrt
@@ -122,6 +123,7 @@ kernel void kernel_dsv41_router_one_384(
         device float *probs,
         device int32_t *selected,
         device float *weights,
+        device uint *poll_out,
         threadgroup float *shmem_f32 [[threadgroup(0)]],
         uint2 tg [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_simdgroup]],
@@ -205,6 +207,21 @@ kernel void kernel_dsv41_router_one_384(
             threadgroup volatile float *quotient = (threadgroup volatile float *)sh_q + lane;
             *quotient = w / total;
             weights[lane] = *quotient * args.scale;
+        }
+        if (args.seq_value != 0u) {
+            uint cksum = args.seq_value * 0x9e3779b9u;
+            for (uint k = 0u; k < args.top_k; ++k) {
+                const int32_t id_k = simd_broadcast(sel_idx, (ushort)k);
+                if (lane == 0u) {
+                    poll_out[2u + k] = (uint)id_k;
+                    cksum ^= ((uint)id_k + 0x7f4a7c15u) * (k + 1u);
+                }
+            }
+            if (lane == 0u) {
+                poll_out[1u] = cksum;
+                atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+                atomic_store_explicit((device atomic_uint *)poll_out, args.seq_value, memory_order_relaxed);
+            }
         }
     }
 }
@@ -1596,6 +1613,536 @@ kernel void kernel_dsv41_flash_attn_vec_exact_rows_h4(
             if (h < 3 || hq < 15) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
+        }
+    }
+}
+
+struct ds4_metal_args_dsv41_fa_2p {
+    uint  raw_cap;
+    uint  raw_start;
+    uint  n_raw;
+    uint  n_comp;
+    uint  n_keys;
+    uint  nwg;
+    uint  comp_mode; /* 0 = f32 direct, 1 = f32 gathered via comp_ids, 2 = f16 direct */
+    uint  nsg_p2;    /* (nwg + 1) / 2: 10 for nwg==20, 16 for nwg==32 */
+    float scale;
+};
+
+/* Stage raw_kv + comp_kv into contiguous zero-padded half4 kv_f16[0 .. nwg*32 - 1]
+ * once per layer so Phase 1 and Phase 2 read L2-resident half4 with zero indirection. */
+kernel void kernel_dsv41_flash_attn_2p_stage(
+        constant ds4_metal_args_dsv41_fa_2p & args [[buffer(0)]],
+        device const char    * raw_kv   [[buffer(1)]],
+        device const char    * comp_kv  [[buffer(2)]],
+        device const int32_t * comp_ids [[buffer(3)]],
+        device       half4   * kv_f16   [[buffer(4)]],
+        uint gid [[thread_position_in_grid]]) {
+    constexpr uint DK4 = 128u;
+    const uint total_vecs = args.nwg * 32u * DK4;
+    if (gid >= total_vecs) return;
+    const uint key = gid >> 7u;
+    const uint col = gid & 127u;
+    if (key >= args.n_keys) {
+        kv_f16[gid] = half4(0.0h);
+        return;
+    }
+    if (key < args.n_raw) {
+        uint phys = args.raw_start + key;
+        if (phys >= args.raw_cap) phys -= args.raw_cap;
+        device const float4 * raw4 = (device const float4 *)raw_kv;
+        kv_f16[gid] = (half4)raw4[(uint64_t)phys * DK4 + col];
+    } else if (args.comp_mode == 1u) {
+        const uint cid = (uint)comp_ids[key - args.n_raw];
+        device const float4 * comp4 = (device const float4 *)comp_kv;
+        kv_f16[gid] = (half4)comp4[(uint64_t)cid * DK4 + col];
+    } else if (args.comp_mode == 2u) {
+        device const half4 * comp_h4 = (device const half4 *)comp_kv;
+        kv_f16[gid] = comp_h4[(uint64_t)(key - args.n_raw) * DK4 + col];
+    } else {
+        device const float4 * comp4 = (device const float4 *)comp_kv;
+        kv_f16[gid] = (half4)comp4[(uint64_t)(key - args.n_raw) * DK4 + col];
+    }
+}
+
+/* Phase 1: Grid = (nwg, 8, 1) = 160 TGs (4 TGs/core), threads = (32, 2, 1), 4 heads/SG.
+ * Zero barriers, zero shmem, 4-key unrolled QK reading L2-hot contiguous half4 kv_f16
+ * (4x K reuse in registers per SG, 16 total head-quads across all 64 heads).
+ * Bit-for-bit identical to ds4_flash_attn_vec_packed8_reduce_f16_512<true>. */
+kernel void kernel_dsv41_flash_attn_2p_qk(
+        constant ds4_metal_args_dsv41_fa_2p & args [[buffer(0)]],
+        device const float4  * q       [[buffer(1)]],
+        device const half4   * kv_f16  [[buffer(2)]],
+        device const float   * sinks   [[buffer(3)]],
+        device       float   * scratch [[buffer(4)]],
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NW = 32;
+    constexpr short C = 32;
+    constexpr short DK4 = 128;
+
+    const uint iwg = tgpig.x;
+    const uint hg  = tgpig.y;
+    if (iwg >= args.nwg || hg >= 8u) return;
+
+    const uint h_base = hg * 8u + (uint)sgitg * 4u;
+    const short lane = (short)tiisg;
+    const uint ic = iwg * (uint)C;
+
+    half4 qr0[4], qr1[4], qr2[4], qr3[4];
+    device const float4 * q0 = q + (uint64_t)(h_base + 0u) * DK4;
+    device const float4 * q1 = q + (uint64_t)(h_base + 1u) * DK4;
+    device const float4 * q2 = q + (uint64_t)(h_base + 2u) * DK4;
+    device const float4 * q3 = q + (uint64_t)(h_base + 3u) * DK4;
+    FOR_UNROLL (short ii = 0; ii < 4; ++ii) {
+        const uint col = (uint)lane + (uint)ii * (uint)NW;
+        qr0[ii] = (half4)q0[col];
+        qr1[ii] = (half4)q1[col];
+        qr2[ii] = (half4)q2[col];
+        qr3[ii] = (half4)q3[col];
+    }
+
+    device const half4 * pk4 = kv_f16 + (uint64_t)ic * DK4 + (uint)lane;
+    float lane_mqk[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (short cc = 0; cc < C; cc += 2) {
+        float mqk0_a = 0.0f, mqk1_a = 0.0f, mqk2_a = 0.0f, mqk3_a = 0.0f;
+        float mqk0_b = 0.0f, mqk1_b = 0.0f, mqk2_b = 0.0f, mqk3_b = 0.0f;
+        device const half4 * pka = pk4 + (uint)cc * DK4;
+        device const half4 * pkb = pka + DK4;
+        FOR_UNROLL (short ii = 0; ii < 4; ++ii) {
+            const float4 kfa = (float4)pka[(uint)ii * (uint)NW];
+            const float4 kfb = (float4)pkb[(uint)ii * (uint)NW];
+            const float4 q0f = (float4)qr0[ii];
+            const float4 q1f = (float4)qr1[ii];
+            const float4 q2f = (float4)qr2[ii];
+            const float4 q3f = (float4)qr3[ii];
+            mqk0_a += dot(kfa, q0f); mqk0_b += dot(kfb, q0f);
+            mqk1_a += dot(kfa, q1f); mqk1_b += dot(kfb, q1f);
+            mqk2_a += dot(kfa, q2f); mqk2_b += dot(kfb, q2f);
+            mqk3_a += dot(kfa, q3f); mqk3_b += dot(kfb, q3f);
+        }
+        mqk0_a = simd_sum(mqk0_a); mqk0_b = simd_sum(mqk0_b);
+        mqk1_a = simd_sum(mqk1_a); mqk1_b = simd_sum(mqk1_b);
+        mqk2_a = simd_sum(mqk2_a); mqk2_b = simd_sum(mqk2_b);
+        mqk3_a = simd_sum(mqk3_a); mqk3_b = simd_sum(mqk3_b);
+        if (lane == cc) {
+            lane_mqk[0] = mqk0_a; lane_mqk[1] = mqk1_a;
+            lane_mqk[2] = mqk2_a; lane_mqk[3] = mqk3_a;
+        } else if (lane == cc + 1) {
+            lane_mqk[0] = mqk0_b; lane_mqk[1] = mqk1_b;
+            lane_mqk[2] = mqk2_b; lane_mqk[3] = mqk3_b;
+        }
+    }
+
+    device float * weights    = scratch;
+    device float * stats_S    = weights + 65536u;
+    device float * stats_M    = stats_S + 2048u;
+    device float * sink_scale = stats_M + 2048u;
+    const half m_lane = (ic + (uint)lane < args.n_keys) ? (half)0.0h : (half)(-MAXHALF);
+
+    FOR_UNROLL (short h = 0; h < 4; ++h) {
+        const uint head = h_base + (uint)h;
+        float M = -FLT_MAX / 2;
+        float S = 0.0f;
+        float out_scale = 1.0f;
+        const float score = fma(lane_mqk[h], args.scale, (float)m_lane);
+        const float old_m = M;
+        M = simd_max(max(M, score));
+        const float ms = exp(old_m - M);
+        const float vs = exp(score - M);
+        S = S * ms + simd_sum(vs);
+        weights[(iwg * 64u + head) * 32u + (uint)lane] = vs;
+
+        if (iwg == 0u) {
+            const float old_m2 = M;
+            const float sink = (lane == 0) ? sinks[head] : (-FLT_MAX / 2);
+            M = simd_max(max(M, sink));
+            const float ms2 = exp(old_m2 - M);
+            const float vs2 = exp(sink - M);
+            S = S * ms2 + simd_sum(vs2);
+            out_scale = ms2;
+        }
+
+        if (lane == 0) {
+            stats_S[head * 32u + iwg] = S;
+            stats_M[head * 32u + iwg] = M;
+            if (iwg == 0u) sink_scale[head] = out_scale;
+        }
+    }
+}
+
+/* Phase 2: Grid = (8, 32, 1) = 256 TGs (6.4 TGs/core), threads = (32, nsg_p2, 1)
+ * where nsg_p2 = (nwg+1)/2 (10 SGs = 20 half-warps for nwg==20, zero idle lanes).
+ * Each half-warp (16 lanes) owns one split iwg = sgitg*2 + (lane>>4) and reads 16
+ * contiguous half4 columns (128 B = 1 full cacheline) for 2 heads (8 regs for lo[2],
+ * 5.44 KB shmem for high occupancy, 2 barriers total). */
+kernel void kernel_dsv41_flash_attn_2p_v(
+        constant ds4_metal_args_dsv41_fa_2p & args [[buffer(0)]],
+        device const half4  * kv_f16   [[buffer(1)]],
+        device const float  * scratch  [[buffer(2)]],
+        device const float2 * rope_tab [[buffer(3)]],
+        device       float4 * dst4     [[buffer(4)]],
+        threadgroup  char   * shmem    [[threadgroup(0)]],
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short C = 32;
+    constexpr short DV4 = 128;
+
+    const uint col_tile = tgpig.x;
+    const uint h_base   = tgpig.y * 2u;
+    if (col_tile >= 8u || h_base >= 64u) return;
+
+    const uint lane  = (uint)tiisg;
+    const uint col16 = lane & 15u;
+    const uint sub   = lane >> 4u;
+    const uint iwg   = (uint)sgitg * 2u + sub;
+    const uint oc    = col_tile * 16u + col16;
+    const uint nwg   = args.nwg;
+
+    device const float * weights    = scratch;
+    device const float * stats_S    = weights + 65536u;
+    device const float * stats_M    = stats_S + 2048u;
+    device const float * sink_scale = stats_M + 2048u;
+
+    float4 lo0 = float4(0.0f);
+    float4 lo1 = float4(0.0f);
+
+    if (iwg < nwg) {
+        const uint ic = iwg * (uint)C;
+        device const half4 * pv = kv_f16 + (uint64_t)ic * DV4 + oc;
+        device const float * w0 = weights + (iwg * 64u + h_base) * 32u;
+        device const float * w1 = w0 + 32u;
+        FOR_UNROLL (short cc = 0; cc < C; ++cc) {
+            const float4 vf = (float4)pv[(uint)cc * DV4];
+            lo0 += vf * float4(w0[cc]);
+            lo1 += vf * float4(w1[cc]);
+        }
+        if (iwg == 0u) {
+            lo0 *= sink_scale[h_base + 0u];
+            lo1 *= sink_scale[h_base + 1u];
+        }
+    }
+
+    threadgroup float4 * partial = (threadgroup float4 *)shmem;
+
+    float rms_h[2];
+    float rinv_h[2];
+    FOR_UNROLL (uint h = 0u; h < 2u; ++h) {
+        const uint head = h_base + h;
+        const float rS = (lane < nwg) ? stats_S[head * 32u + lane] : 0.0f;
+        const float rM = (lane < nwg) ? stats_M[head * 32u + lane] : (-FLT_MAX / 2);
+        const float rmax = simd_max(rM);
+        const float rms = exp(rM - rmax);
+        const float sumS = simd_sum(rS * rms);
+        rms_h[h] = rms;
+        rinv_h[h] = (sumS == 0.0f) ? 0.0f : (1.0f / sumS);
+    }
+
+    FOR_UNROLL (uint h = 0u; h < 2u; ++h) {
+        if (iwg < nwg) {
+            partial[iwg * 17u + col16] = (h == 0u) ? lo0 : lo1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint head = h_base + h;
+        const float rms = rms_h[h];
+        const float rinv = rinv_h[h];
+
+        for (uint c = (uint)sgitg; c < 16u; c += args.nsg_p2) {
+            const float4 materialized = (lane < nwg) ? partial[lane * 17u + c] : float4(0.0f);
+            const float4 reduced = simd_sum(materialized * rms);
+            if (lane == 0u) {
+                const uint out_col = col_tile * 16u + c;
+                const float4 t = reduced * rinv;
+                float4 r = float4(ds4_bf16_round(t.x), ds4_bf16_round(t.y),
+                                  ds4_bf16_round(t.z), ds4_bf16_round(t.w));
+                if (out_col >= 112u) {
+                    const uint p0 = 2u * (out_col - 112u);
+                    const float2 c0 = rope_tab[p0];
+                    const float2 c1 = rope_tab[p0 + 1u];
+                    const float s0 = -c0.y, s1 = -c1.y;
+                    const float re0 = r.x, im0 = r.y, re1 = r.z, im1 = r.w;
+                    r.x = ds4_bf16_round(fma(re0, c0.x, -(im0 * s0)));
+                    r.y = ds4_bf16_round(fma(im0, c0.x, re0 * s0));
+                    r.z = ds4_bf16_round(fma(re1, c1.x, -(im1 * s1)));
+                    r.w = ds4_bf16_round(fma(im1, c1.x, re1 * s1));
+                }
+                dst4[head * DV4 + out_col] = r;
+            }
+        }
+
+        if (h == 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+struct ds4_metal_args_dsv41_fa_rows_2p {
+    uint  start;
+    uint  previous;
+    uint  ratio;
+    uint  row_offset;
+    uint  chunk_rows;
+    uint  n_head;
+    uint  top_k;
+    uint  nwg_max;
+    uint  nsg_p2;
+    float scale;
+};
+
+/* Batched 2-Phase Exact Attention Phase 1 (QK + online per-split softmax) for short_prefill_exact:
+ * Zero barriers, zero shmem, skips empty splits (ic >= n_keys_t) and matches
+ * kernel_dsv41_flash_attn_vec_exact_rows_h4 bit-for-bit. */
+kernel void kernel_dsv41_fa_rows_2p_qk(
+        constant ds4_metal_args_dsv41_fa_rows_2p & args [[buffer(0)]],
+        device const float4  * q           [[buffer(1)]],
+        device const float4  * raw_prefill [[buffer(2)]],
+        device const float4  * comp_cache  [[buffer(3)]],
+        device const int32_t * sel_comp    [[buffer(4)]],
+        device const float   * sinks       [[buffer(5)]],
+        device       float   * scratch     [[buffer(6)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NW = 32;
+    constexpr short C = 32;
+    constexpr short DK4 = 128;
+
+    const uint iwg = tgpig.x;
+    const uint hg  = tgpig.y;
+    const uint local_row = tgpig.z;
+    if (iwg >= args.nwg_max || hg >= 8u || local_row >= args.chunk_rows) return;
+
+    const uint row = args.row_offset + local_row;
+    const uint pos = args.start + row;
+    const uint n_raw = min(pos + 1u, 128u);
+    const uint raw_base = args.previous + row + 1u - n_raw;
+    const uint n_comp_t = args.ratio ? ((pos + 1u) / args.ratio) : 0u;
+    const uint attended_t = min(n_comp_t, args.top_k);
+    const uint n_keys_t = n_raw + attended_t;
+
+    const uint h_base = hg * 8u + (uint)sgitg * 4u;
+    const short lane = (short)tiisg;
+    const uint ic = iwg * (uint)C;
+
+    const uint64_t w_base = (uint64_t)args.chunk_rows * args.nwg_max * 2048ull;
+    const uint64_t s_base = w_base;
+    const uint64_t m_base = s_base + (uint64_t)args.chunk_rows * 2048ull;
+    const uint64_t k_base = m_base + (uint64_t)args.chunk_rows * 2048ull;
+    device float * weights    = scratch;
+    device float * stats_S    = scratch + s_base;
+    device float * stats_M    = scratch + m_base;
+    device float * sink_scale = scratch + k_base;
+
+    if (ic >= n_keys_t) {
+        if (lane == 0) {
+            FOR_UNROLL (short h = 0; h < 4; ++h) {
+                const uint head = h_base + (uint)h;
+                const uint64_t st_idx = (uint64_t)local_row * 2048ull + (uint64_t)head * 32ull + iwg;
+                stats_S[st_idx] = 0.0f;
+                stats_M[st_idx] = -FLT_MAX / 2;
+            }
+        }
+        return;
+    }
+
+    half4 qr[4][4];
+    FOR_UNROLL (short h = 0; h < 4; ++h) {
+        device const float4 * q4 = q + ((uint64_t)row * args.n_head + (h_base + (uint)h)) * DK4;
+        FOR_UNROLL (short ii = 0; ii < 4; ++ii) {
+            qr[h][ii] = (half4)q4[(uint)lane + (uint)ii * (uint)NW];
+        }
+    }
+
+    device const int32_t * sel_row = sel_comp + (uint64_t)row * args.top_k;
+    const uint my_key = ic + (uint)lane;
+    int my_src = INT_MIN;
+    if (my_key < n_raw) {
+        my_src = ~(int)(raw_base + my_key);
+    } else if (my_key < n_keys_t) {
+        my_src = sel_row[my_key - n_raw];
+    }
+
+    float lane_mqk[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (short cc = 0; cc < C; cc += 2) {
+        const int src0 = simd_broadcast(my_src, (ushort)(cc + 0));
+        const int src1 = simd_broadcast(my_src, (ushort)(cc + 1));
+        float mqk0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float mqk1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        if (src0 != INT_MIN) {
+            device const float4 * krow0 = (src0 < 0)
+                ? (raw_prefill + (uint64_t)(~src0) * DK4)
+                : (comp_cache + (uint64_t)src0 * DK4);
+            FOR_UNROLL (short ii = 0; ii < 4; ++ii) {
+                const float4 kv = (float4)(half4)krow0[(uint)lane + (uint)ii * (uint)NW];
+                FOR_UNROLL (short h = 0; h < 4; ++h) {
+                    mqk0[h] += dot(kv, (float4)qr[h][ii]);
+                }
+            }
+        }
+        if (src1 != INT_MIN) {
+            device const float4 * krow1 = (src1 < 0)
+                ? (raw_prefill + (uint64_t)(~src1) * DK4)
+                : (comp_cache + (uint64_t)src1 * DK4);
+            FOR_UNROLL (short ii = 0; ii < 4; ++ii) {
+                const float4 kv = (float4)(half4)krow1[(uint)lane + (uint)ii * (uint)NW];
+                FOR_UNROLL (short h = 0; h < 4; ++h) {
+                    mqk1[h] += dot(kv, (float4)qr[h][ii]);
+                }
+            }
+        }
+        FOR_UNROLL (short h = 0; h < 4; ++h) {
+            const float r0 = simd_sum(mqk0[h]);
+            const float r1 = simd_sum(mqk1[h]);
+            if (lane == cc + 0) lane_mqk[h] = r0;
+            else if (lane == cc + 1) lane_mqk[h] = r1;
+        }
+    }
+
+    const half m_lane = (my_key < n_keys_t) ? (half)0.0h : (half)(-MAXHALF);
+    FOR_UNROLL (short h = 0; h < 4; ++h) {
+        const uint head = h_base + (uint)h;
+        float M = -FLT_MAX / 2;
+        float S = 0.0f;
+        float out_scale = 1.0f;
+        const float score = fma(lane_mqk[h], args.scale, (float)m_lane);
+        const float old_m = M;
+        M = simd_max(max(M, score));
+        const float ms = exp(old_m - M);
+        const float vs = exp(score - M);
+        S = S * ms + simd_sum(vs);
+        const uint64_t w_idx = ((uint64_t)local_row * args.nwg_max + iwg) * 2048ull +
+                               (uint64_t)head * 32ull + (uint)lane;
+        weights[w_idx] = vs;
+
+        if (iwg == 0u) {
+            const float old_m2 = M;
+            const float sink = (lane == 0) ? sinks[head] : (-FLT_MAX / 2);
+            M = simd_max(max(M, sink));
+            const float ms2 = exp(old_m2 - M);
+            const float vs2 = exp(sink - M);
+            S = S * ms2 + simd_sum(vs2);
+            out_scale = ms2;
+        }
+        if (lane == 0) {
+            const uint64_t st_idx = (uint64_t)local_row * 2048ull + (uint64_t)head * 32ull + iwg;
+            stats_S[st_idx] = S;
+            stats_M[st_idx] = M;
+            if (iwg == 0u) sink_scale[(uint64_t)local_row * 64ull + head] = out_scale;
+        }
+    }
+}
+
+/* Batched 2-Phase Exact Attention Phase 2 (V accumulation + split reduction):
+ * Grid = (8, 32, chunk_rows), threads = (32, nsg_p2, 1), ONLY 2 barriers total (vs 128)
+ * and ~2.7 KB shmem (vs 15.9 KB), matching exact_rows_h4 bit-for-bit. */
+kernel void kernel_dsv41_fa_rows_2p_v(
+        constant ds4_metal_args_dsv41_fa_rows_2p & args [[buffer(0)]],
+        device const float4  * raw_prefill [[buffer(1)]],
+        device const float4  * comp_cache  [[buffer(2)]],
+        device const int32_t * sel_comp    [[buffer(3)]],
+        device const float   * scratch     [[buffer(4)]],
+        device       float4  * dst         [[buffer(5)]],
+        threadgroup  char    * shmem       [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short C = 32;
+    constexpr short DK4 = 128;
+
+    const uint col_tile = tgpig.x;
+    const uint h_base   = tgpig.y * 2u;
+    const uint local_row = tgpig.z;
+    if (col_tile >= 8u || h_base >= 64u || local_row >= args.chunk_rows) return;
+
+    const uint row = args.row_offset + local_row;
+    const uint pos = args.start + row;
+    const uint n_raw = min(pos + 1u, 128u);
+    const uint raw_base = args.previous + row + 1u - n_raw;
+    const uint n_comp_t = args.ratio ? ((pos + 1u) / args.ratio) : 0u;
+    const uint attended_t = min(n_comp_t, args.top_k);
+    const uint n_keys_t = n_raw + attended_t;
+    device const int32_t * sel_row = sel_comp + (uint64_t)row * args.top_k;
+
+    const uint lane  = (uint)tiisg;
+    const uint col16 = lane & 15u;
+    const uint sub   = lane >> 4u;
+    const uint iwg   = (uint)sgitg * 2u + sub;
+    const uint oc    = col_tile * 16u + col16;
+    const uint nwg   = args.nwg_max;
+
+    const uint64_t s_base = (uint64_t)args.chunk_rows * nwg * 2048ull;
+    const uint64_t m_base = s_base + (uint64_t)args.chunk_rows * 2048ull;
+    const uint64_t k_base = m_base + (uint64_t)args.chunk_rows * 2048ull;
+    device const float * weights    = scratch;
+    device const float * stats_S    = scratch + s_base;
+    device const float * stats_M    = scratch + m_base;
+    device const float * sink_scale = scratch + k_base;
+
+    float4 lo0 = float4(0.0f);
+    float4 lo1 = float4(0.0f);
+
+    if (iwg < nwg) {
+        const uint ic = iwg * (uint)C;
+        if (ic < n_keys_t) {
+            const uint lim = min((uint)C, n_keys_t - ic);
+            device const float * w0 = weights + ((uint64_t)local_row * nwg + iwg) * 2048ull + (uint64_t)h_base * 32ull;
+            device const float * w1 = w0 + 32u;
+            for (uint cc = 0u; cc < lim; ++cc) {
+                const uint key_idx = ic + cc;
+                device const float4 * vrow = (key_idx < n_raw)
+                    ? (raw_prefill + (uint64_t)(raw_base + key_idx) * DK4)
+                    : (comp_cache + (uint64_t)sel_row[key_idx - n_raw] * DK4);
+                const float4 vv = float4((half4)vrow[oc]);
+                lo0 += vv * float4(w0[cc]);
+                lo1 += vv * float4(w1[cc]);
+            }
+            if (iwg == 0u) {
+                lo0 *= sink_scale[(uint64_t)local_row * 64ull + h_base + 0u];
+                lo1 *= sink_scale[(uint64_t)local_row * 64ull + h_base + 1u];
+            }
+        }
+    }
+
+    threadgroup float4 * partial = (threadgroup float4 *)shmem;
+
+    float rms_h[2];
+    float rinv_h[2];
+    FOR_UNROLL (uint h = 0u; h < 2u; ++h) {
+        const uint head = h_base + h;
+        const uint64_t st_base = (uint64_t)local_row * 2048ull + (uint64_t)head * 32ull;
+        const float rS = (lane < nwg) ? stats_S[st_base + lane] : 0.0f;
+        const float rM = (lane < nwg) ? stats_M[st_base + lane] : (-FLT_MAX / 2);
+        const float rmax = simd_max(rM);
+        const float rms = exp(rM - rmax);
+        const float sumS = simd_sum(rS * rms);
+        rms_h[h] = rms;
+        rinv_h[h] = (sumS == 0.0f) ? 0.0f : (1.0f / sumS);
+    }
+
+    FOR_UNROLL (uint h = 0u; h < 2u; ++h) {
+        if (iwg < nwg) {
+            partial[iwg * 17u + col16] = (h == 0u) ? lo0 : lo1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint head = h_base + h;
+        const float rms = rms_h[h];
+        const float rinv = rinv_h[h];
+        device float4 * dst4 = dst + ((uint64_t)row * args.n_head + head) * DK4;
+
+        for (uint c = (uint)sgitg; c < 16u; c += args.nsg_p2) {
+            const float4 materialized = (lane < nwg) ? partial[lane * 17u + c] : float4(0.0f);
+            const float4 reduced = simd_sum(materialized * rms);
+            if (lane == 0u) {
+                dst4[col_tile * 16u + c] = reduced * rinv;
+            }
+        }
+
+        if (h == 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

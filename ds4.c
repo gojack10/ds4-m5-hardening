@@ -44459,7 +44459,6 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             }
             if (ok) ok = ds4_gpu_begin_commands() != 0;
             if (!il) {
-#ifndef __APPLE__
                 if (ok && !g->image_count) {
                     float *pre = calloc((size_t)count * DS4_N_HC, sizeof(float));
                     if (!pre) ok = false;
@@ -44472,9 +44471,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                                 DS4_N_VOCAB, count, DS4_N_EMBD, DS4_N_HC);
                         free(pre);
                     }
-                } else
-#endif
-                {
+                } else {
                     const float initial_pre[] = {1, 0, 0, 0};
                     for (uint32_t t = 0; ok && t < count; t++) {
                         ok = ds4_gpu_tensor_write(g->rows_view[t].pre, 0, initial_pre, sizeof(initial_pre)) &&
@@ -45236,9 +45233,10 @@ static bool ds41_graph_short_prefill_exact(ds41_gpu_graph *g, const ds4_model *m
             ok = ds4_gpu_attention_output_low_q8_rows_exact_tensor(active.low, m->map, m->size,
                      l->attn_output_a->abs_offset, 4096, DS4_N_LORA_O, DS4_N_OUT_GROUP,
                      0, DS4_N_OUT_GROUP, active.heads, count) &&
+                 ds4_gpu_dsv41_quantize(active.low, DS4_N_OUT_GROUP * DS4_N_LORA_O, count, DS4_V41_BF16) &&
                  ds4_gpu_matmul_q8_0_rows_exact_tensor(active.block, m->map, m->size,
                      l->attn_output_b->abs_offset, l->attn_output_b->dim[0], l->attn_output_b->dim[1],
-                     active.low, count, 3) &&
+                     active.low, count, 0) &&
                  ds41_writer_hook(g, active.block, il, initial_start, count) &&
                  ds4_gpu_dsv41_quantize(active.block, DS4_N_EMBD, count, DS4_V41_BF16) &&
                  ds4_gpu_hc_expand_split_tensor(active.after_attn, active.block, active.residual,
@@ -45269,9 +45267,10 @@ static bool ds41_graph_short_prefill_exact(ds41_gpu_graph *g, const ds4_model *m
                  ds4_gpu_dsv41_shared_swiglu(active.shared_mid, active.shared_gate, active.shared_up,
                      m->map, m->size, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
                      DS4_N_EMBD, DS4_N_FF_EXP, active.norm, DS4_SWIGLU_CLAMP_EXP, count) &&
+                 ds4_gpu_dsv41_quantize(active.shared_mid, DS4_N_FF_EXP, count, DS4_V41_BF16) &&
                  ds4_gpu_matmul_q8_0_rows_exact_tensor(active.shared, m->map, m->size,
                      l->ffn_down_shexp->abs_offset, l->ffn_down_shexp->dim[0], l->ffn_down_shexp->dim[1],
-                     active.shared_mid, count, 2) &&
+                     active.shared_mid, count, 1) &&
                  ds4_gpu_routed_moe_batch_tensor(active.routed, active.gate, active.up, active.mid,
                      active.experts, m->map, m->size,
                      l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
