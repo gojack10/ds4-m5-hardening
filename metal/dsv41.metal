@@ -1156,6 +1156,50 @@ kernel void kernel_dsv41_query_deferred_hc_mix_only(
     }
 }
 
+/* NR0=2 (2 rows/SG = 1 RoPE pair) query + deferred HC mix-split-only + dual-output KV rope-quantize.
+ * Eliminates the threadgroup barrier & shmem pair exchange on all query TGs, halves query TGs (2048 vs 4096),
+ * and reuses input x loads across 2 rows via ds4_q8_short_value2<40, false>. Bit-identical to NR0=1. */
+kernel void kernel_dsv41_query_deferred_hc_mix_only_nr2(
+        constant ds4_metal_args_hc_norm_mix &hc [[buffer(0)]],
+        constant ds4_metal_args_dsv4_hc_split_weighted_sum_norm &split_args [[buffer(1)]],
+        device const char *residual [[buffer(2)]], device const char *hc_weight [[buffer(3)]],
+        device char *mix [[buffer(4)]], device const float *scale [[buffer(5)]],
+        device const float *base [[buffer(6)]], device char *split [[buffer(7)]],
+        device atomic_uint *completion [[buffer(8)]],
+        constant ds4_metal_args_mul_mv &mv [[buffer(9)]],
+        device const char *weight [[buffer(10)]], device const char *x [[buffer(11)]],
+        device float *q [[buffer(12)]], constant ds4_metal_args_mv_rope &rope [[buffer(13)]],
+        constant ds4_metal_args_dsv41_rope_quantize &kv_args [[buffer(14)]],
+        device const float *kv [[buffer(15)]], device float *cache [[buffer(16)]],
+        device float *raw_log [[buffer(17)]], constant uint &write_raw_log [[buffer(18)]],
+        threadgroup char *shmem [[threadgroup(0)]], uint3 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]], ushort simd [[simdgroup_index_in_threadgroup]]) {
+    if (group.x < 6u) {
+        dsv41_hc_mix_split_only_body<4>(hc, split_args, residual, hc_weight, mix,
+            scale, base, split, completion, shmem, group, lane, simd);
+        return;
+    }
+    if (group.x < 8u) {
+        dsv41_rope_quantize_body_dual(kv_args, kv, cache, raw_log, write_raw_log,
+            (group.x - 6u) * 8u + simd, lane);
+        return;
+    }
+    const uint tile = group.x - 8u;
+    const uint row = (tile * 8u + simd) * 2u;
+    const float2 vals = ds4_q8_short_value2<40, false>(mv, weight, x, row, lane);
+    if (lane == 0) {
+        const uint col = row % rope.width;
+        const float re = vals.x, im = vals.y;
+        if (col >= rope.width - 64u) {
+            const float theta = float(rope.start) * rope.frequencies[(col - (rope.width - 64u)) >> 1u];
+            const float c = precise::cos(theta);
+            const float sn = precise::sin(theta);
+            q[row] = ds4_bf16_round(fma(re, c, -(im * sn)));
+            q[row + 1u] = ds4_bf16_round(fma(im, c, re * sn));
+        } else { q[row] = re; q[row + 1u] = im; }
+    }
+}
+
 /* The decode reduce of flash_attn.metal with V4.1's transforming writer. */
 kernel void kernel_dsv41_flash_attn_vec_reduce_heads(
         constant ds4_metal_args_flash_attn_ext_vec_reduce & args,
