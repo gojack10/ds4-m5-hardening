@@ -537,7 +537,7 @@ bool ds4_engram_read_batch_finish(ds4_engram_prefetch *p) {
     return ok;
 }
 
-enum { TOKEN_READERS = 4 };
+enum { TOKEN_READERS = 12 };
 
 typedef struct {
     pthread_t thread;

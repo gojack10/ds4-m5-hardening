@@ -277,6 +277,23 @@ int ds4_gpu_dsv41_attention_decode_exact_rows(
         const ds4_gpu_tensor *comp_cache, const ds4_gpu_tensor *selected_comp,
         uint32_t start, uint32_t ratio, uint32_t n_rows,
         uint32_t n_head, uint32_t head_dim, uint32_t top_k);
+/* Arm deferred HC_ffn + shared expert for streaming routed MoE run-ahead so
+ * CB #1 flushes right after the router and FFN runs concurrently in CB #2. */
+int ds4_gpu_dsv41_stream_ffn_start(
+        ds4_gpu_tensor *shared_gate, ds4_gpu_tensor *shared_up,
+        ds4_gpu_tensor *shared_mid, ds4_gpu_tensor *shared_out,
+        const void *model_map, uint64_t model_size,
+        uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset,
+        uint32_t model_dim, uint32_t shared_dim,
+        const ds4_gpu_tensor *x, float clamp,
+        ds4_gpu_tensor *hc_mix, ds4_gpu_tensor *hc_x, ds4_gpu_tensor *hc_norm,
+        ds4_gpu_tensor *hc_split, const ds4_gpu_tensor *hc_stream,
+        const ds4_gpu_tensor *hc_pre,
+        uint64_t hc_fn_offset, uint64_t hc_scale_offset,
+        uint64_t hc_base_offset, uint64_t hc_norm_offset,
+        uint32_t hc_sinkhorn_iters, float hc_eps, float hc_norm_eps);
+int ds4_gpu_dsv41_stream_ffn_finish(int *hc_done_out);
+void ds4_gpu_dsv41_stream_ffn_abort(void);
 #endif
 /* Single-Mac decode: the block input's collapse and norm now, then its hyper-connection weights inside the query
  * projection's dispatch, which also ropes and stores the layer's KV row. 0 when DS4_GPU_V41_DEFERRED_HC is off. */

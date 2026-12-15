@@ -591,6 +591,20 @@ uint32_t ds4_gpu_stream_expert_cache_plan_seed_layer(
         uint32_t        layers_remaining,
         int32_t        *experts_out,
         uint32_t       *priorities_out);
+/* Cache-aware double-buffered F_NOCACHE prefill layer staging: reads only
+ * uncached experts of each layer into reusable shared Metal buffers while
+ * reusing resident expert-cache slabs directly via EXPERT_ADDRESSES kernels. */
+int ds4_gpu_stream_prefill_stage_supported(void);
+int ds4_gpu_stream_prefill_stage_begin(
+        uint32_t n_layers,
+        uint32_t n_total_expert,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes);
+int ds4_gpu_stream_prefill_stage_start(const ds4_gpu_stream_expert_table *table);
+int ds4_gpu_stream_prefill_stage_join(uint32_t layer);
+void ds4_gpu_stream_prefill_stage_unpin(uint32_t layer);
+void ds4_gpu_stream_prefill_stage_release(uint32_t layer);
+void ds4_gpu_stream_prefill_stage_end(void);
 #endif
 void ds4_gpu_print_memory_report(const char *label);
 

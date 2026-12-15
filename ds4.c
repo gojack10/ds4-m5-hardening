@@ -41911,6 +41911,14 @@ static void ds41_index_bf16_restore(ds41_gpu_graph *g, uint32_t pos) {
 #endif
 }
 
+#ifdef __APPLE__
+static bool ds41_concurrent_ffn_on(void);
+static bool ds41_stream_concurrent_ffn_on(void) {
+    const char *e = getenv("DS4_METAL_DISABLE_STREAM_CONCURRENT_FFN");
+    return ds41_concurrent_ffn_on() && !(e && e[0] && strcmp(e, "0") != 0);
+}
+#endif
+
 /* One block's HC input: the mixer projection, then split, weighted sum with
  * the previous block's pre weights and norm; each half fused where the fused
  * kernel reproduces the separate ones. */
@@ -41925,7 +41933,8 @@ static bool ds41_hc_mix(ds41_gpu_graph *g, const ds4_model *m,
 #ifdef __APPLE__
     if (ffn) {
         g->hc_ffn_deferred = false;
-        if (g->scalar_decode && g->tp_world == 1 && !g->quality && !g->streaming && !g->imatrix &&
+        const bool allow_stream_hc_ffn = !g->streaming || ds41_stream_concurrent_ffn_on();
+        if (g->scalar_decode && g->tp_world == 1 && !g->quality && allow_stream_hc_ffn && !g->imatrix &&
             fn->type == DS4_TENSOR_F16 && norm->type == DS4_TENSOR_F32 &&
             l->ffn_gate_inp->type == DS4_TENSOR_F32 && l->ffn_gate_inp->dim[0] == 5120 &&
             l->ffn_gate_inp->dim[1] == 384 &&
@@ -42694,8 +42703,23 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
             m->map, m->size, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
             l->ffn_down_shexp->abs_offset, DS4_N_EMBD, DS4_N_FF_EXP, g->tp_rank * shared_dim, shared_dim,
             g->norm, DS4_SWIGLU_CLAMP_EXP);
-    if (concurrent || concurrent_tp) shared_queued = true;
-    if (g->hc_ffn_deferred) {
+    const bool stream_concurrent = !concurrent && !concurrent_tp && shared_here && !shared_down &&
+        g->tp_world == 1 && g->streaming && !g->quality && ds41_stream_concurrent_ffn_on() &&
+        l->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS && l->ffn_down_exps->type == DS4_TENSOR_Q2_K &&
+        l->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 && l->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
+        l->ffn_down_shexp->type == DS4_TENSOR_Q8_0 &&
+        ds4_gpu_dsv41_stream_ffn_start(
+            g->shared_gate, g->shared_up, g->shared_mid, g->shared,
+            m->map, m->size,
+            l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset, l->ffn_down_shexp->abs_offset,
+            DS4_N_EMBD, DS4_N_FF_EXP, g->norm, DS4_SWIGLU_CLAMP_EXP,
+            g->hc_ffn_deferred ? g->mix : NULL, g->x, g->flat_norm, g->ffn_split,
+            g->after_attn, g->attn_split,
+            l->hc_ffn_fn->abs_offset, l->hc_ffn_scale->abs_offset,
+            l->hc_ffn_base->abs_offset, l->ffn_norm->abs_offset,
+            DS4_N_HC_SINKHORN_ITER, DS4_HC_EPS, DS4_RMS_EPS);
+    if (concurrent || concurrent_tp || stream_concurrent) shared_queued = true;
+    if (g->hc_ffn_deferred && !stream_concurrent) {
         /* HC is independent of routing and both experts. Put the original
          * kernel in the concurrent gate/up level, using dead norm scratch
          * so every expert continues reading the first normalized collapse. */
@@ -42757,6 +42781,28 @@ static bool ds41_moe_partial(ds41_gpu_graph *g, const ds4_model *m,
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
     if (shared_queued && !ds4_gpu_dsv41_shared_join()) return false;
 #elif defined(__APPLE__)
+    if (stream_concurrent) {
+        int hc_done = 0;
+        if (!routed_ok) {
+            ds4_gpu_dsv41_stream_ffn_abort();
+        } else {
+            const int ffn_done = ds4_gpu_dsv41_stream_ffn_finish(&hc_done);
+            if (hc_done) g->hc_ffn_deferred = false;
+            if (g->hc_ffn_deferred) {
+                if (!ds4_gpu_dsv41_hc_block_input_rows(g->mix, g->x, g->flat_norm, g->ffn_split,
+                        g->after_attn, g->attn_split, m->map, m->size,
+                        l->hc_ffn_fn->abs_offset, l->hc_ffn_scale->abs_offset, l->hc_ffn_base->abs_offset,
+                        l->ffn_norm->abs_offset, DS4_N_HC * DS4_N_EMBD, 24u, DS4_N_EMBD, DS4_N_HC,
+                        DS4_N_HC_SINKHORN_ITER, DS4_HC_EPS, DS4_RMS_EPS, 1u, DS4_N_HC)) return false;
+                g->hc_ffn_deferred = false;
+            }
+            if (!ffn_done &&
+                !(ds4_gpu_dsv41_shared_swiglu(g->shared_mid, g->shared_gate, g->shared_up, m->map, m->size,
+                      l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset, DS4_N_EMBD, DS4_N_FF_EXP,
+                      g->norm, DS4_SWIGLU_CLAMP_EXP, 1u) && ds41_shared_down(g, m, l))) return false;
+            g->shared_done = true;
+        }
+    }
     if (concurrent) {
         if (!routed_ok) ds4_gpu_parallel_ffn_abort();
         else if (!ds4_gpu_parallel_ffn_finish() &&
@@ -44189,14 +44235,51 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         !getenv("DS4_METAL_DISABLE_V41_ENGRAM_PIPELINE");
     bool engram_prefetched = overlap_engram &&
         ds41_engram_prefetch_start(&engram_prefetch, g, 0, total_count);
-    bool ok = !g->streaming || metal_graph_stream_map_token(m, w);
+    bool cache_sweep = false;
+    const uint32_t end_layer = encoder_only ? 20u : DS4_N_LAYER;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (g->streaming && !g->encoder_resident && !g->quality && g->tp_world == 1 &&
+        !g->imatrix && batch_moe && !g->verify_prefix &&
+        total_count >= 32u && (!decoder_suffix || total_count < 8192u) &&
+        (total_count % encoder_chunk == 0u || total_count % encoder_chunk >= 32u) &&
+        ds4_gpu_stream_prefill_stage_supported()) {
+        uint64_t gate_eb = 0, down_eb = 0;
+        bool uniform = true;
+        for (uint32_t l = 0; l < end_layer; l++) {
+            const ds4_layer_weights *lw = &w->layer[l];
+            if (!lw->ffn_gate_exps || !lw->ffn_up_exps || !lw->ffn_down_exps ||
+                lw->ffn_gate_exps->type != DS4_TENSOR_IQ2_XXS ||
+                lw->ffn_up_exps->type != DS4_TENSOR_IQ2_XXS ||
+                lw->ffn_down_exps->type != DS4_TENSOR_Q2_K) {
+                uniform = false;
+                break;
+            }
+            const uint64_t g_eb = routed_expert_row_bytes(lw->ffn_gate_exps) * DS4_N_FF_EXP;
+            const uint64_t d_eb = routed_expert_row_bytes(lw->ffn_down_exps) * DS4_N_EMBD;
+            if (l == 0) { gate_eb = g_eb; down_eb = d_eb; }
+            else if (g_eb != gate_eb || d_eb != down_eb) { uniform = false; break; }
+        }
+        if (uniform && ds4_gpu_stream_prefill_stage_begin(end_layer, DS4_N_EXPERT, gate_eb, down_eb)) {
+            const ds4_gpu_stream_expert_table t0 = graph_stream_expert_table_make(
+                m, &w->layer[0], 0, gate_eb, down_eb);
+            if (ds4_gpu_stream_prefill_stage_start(&t0)) {
+                cache_sweep = true;
+            } else {
+                ds4_gpu_stream_prefill_stage_end();
+            }
+        }
+    }
+#endif
+    bool ok = !g->streaming ||
+        (cache_sweep ? metal_graph_stream_map_decode_static_all(m, w)
+                     : metal_graph_stream_map_token(m, w));
     metal_graph_stream_prepare_slot prepare = {0};
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         if (cancel && cancel(cancel_ud)) { ok = false; break; }
         if (encoder_only && il == 20u) {
             /* Publish every encoder key, but leave the decoder invalid until
              * the last sweep rebuilds its exact 2541-token dependency suffix. */
-            if (g->streaming) ok = metal_graph_stream_map_layer_decode(m, w, il);
+            if (g->streaming && !cache_sweep) ok = metal_graph_stream_map_layer_decode(m, w, il);
             if (ok) ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
                 0, total_count, true, batch_hc, batch_attention, cancel, cancel_ud);
             break;
@@ -44208,51 +44291,65 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         const uint64_t ns0 = want_layer_timing ? ds4_profile_now() : 0;
         const double t0 = (profile && !ns0) ? now_sec() : 0;
         if (g->streaming) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+            if (cache_sweep) {
+                ok = ds4_gpu_stream_prefill_stage_join(il) != 0;
+                if (ok && il + 1u < end_layer) {
+                    const ds4_gpu_stream_expert_table next_table =
+                        graph_stream_expert_table_make(m, &w->layer[il + 1u], il + 1u,
+                            routed_expert_row_bytes(w->layer[il + 1u].ffn_gate_exps) * DS4_N_FF_EXP,
+                            routed_expert_row_bytes(w->layer[il + 1u].ffn_down_exps) * DS4_N_EMBD);
+                    ok = ds4_gpu_stream_prefill_stage_start(&next_table) != 0;
+                }
+            } else
+#endif
+            {
 #ifdef __APPLE__
-            const uint32_t first_count = total_count < encoder_chunk ? total_count : encoder_chunk;
-            if (!g->encoder_resident || il >= 20)
-                ok = metal_graph_stream_prepare_join_layer(NULL, m, w, il, first_count,
-                        false, true, false, false, &prepare, 1);
+                const uint32_t first_count = total_count < encoder_chunk ? total_count : encoder_chunk;
+                if (!g->encoder_resident || il >= 20)
+                    ok = metal_graph_stream_prepare_join_layer(NULL, m, w, il, first_count,
+                            false, true, false, false, &prepare, 1);
 #endif
 #ifdef DS4_ROCM_BUILD
-            /* Keep full expert layers out of the static tensor cache. The
-             * two bounded layer slots are already reserved by admission. */
-            if (ok) ok = metal_graph_stream_map_layer_decode(m, w, il);
-            if (ok) {
-                const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m,
-                    &w->layer[il], il,
-                    routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
-                    routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
-                ok = ds4_gpu_stream_expert_cache_load_layer(&table) != 0;
-            }
+                /* Keep full expert layers out of the static tensor cache. The
+                 * two bounded layer slots are already reserved by admission. */
+                if (ok) ok = metal_graph_stream_map_layer_decode(m, w, il);
+                if (ok) {
+                    const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(m,
+                        &w->layer[il], il,
+                        routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
+                        routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
+                    ok = ds4_gpu_stream_expert_cache_load_layer(&table) != 0;
+                }
 #else
-            if (ok) ok = metal_graph_stream_map_layer(m, w, il);
+                if (ok) ok = metal_graph_stream_map_layer(m, w, il);
 #endif
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
-            /* File-ordered selected reads are the default. Whole-layer
-             * prefetch trades unused weight reads for overlap; retain it as
-             * an explicit option for other storage/workload combinations. */
-            if (ok && total_count >= 2048u &&
-                getenv("DS4_CUDA_ENABLE_SSD_PREFETCH") != NULL) {
-                const ds4_gpu_stream_expert_table current = graph_stream_expert_table_make(m,
-                    &w->layer[il], il,
-                    routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
-                    routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
-                ds4_gpu_stream_expert_table next = {0};
-                const bool more = il + 1u < (encoder_only ? 20u : DS4_N_LAYER);
-                if (more) next = graph_stream_expert_table_make(m, &w->layer[il + 1u], il + 1u,
-                    routed_expert_row_bytes(w->layer[il + 1u].ffn_gate_exps) * DS4_N_FF_EXP,
-                    routed_expert_row_bytes(w->layer[il + 1u].ffn_down_exps) * DS4_N_EMBD);
-                (void)ds4_gpu_stream_expert_cache_prefetch(&current, more ? &next : NULL);
-            }
+                /* File-ordered selected reads are the default. Whole-layer
+                 * prefetch trades unused weight reads for overlap; retain it as
+                 * an explicit option for other storage/workload combinations. */
+                if (ok && total_count >= 2048u &&
+                    getenv("DS4_CUDA_ENABLE_SSD_PREFETCH") != NULL) {
+                    const ds4_gpu_stream_expert_table current = graph_stream_expert_table_make(m,
+                        &w->layer[il], il,
+                        routed_expert_row_bytes(w->layer[il].ffn_gate_exps) * DS4_N_FF_EXP,
+                        routed_expert_row_bytes(w->layer[il].ffn_down_exps) * DS4_N_EMBD);
+                    ds4_gpu_stream_expert_table next = {0};
+                    const bool more = il + 1u < (encoder_only ? 20u : DS4_N_LAYER);
+                    if (more) next = graph_stream_expert_table_make(m, &w->layer[il + 1u], il + 1u,
+                        routed_expert_row_bytes(w->layer[il + 1u].ffn_gate_exps) * DS4_N_FF_EXP,
+                        routed_expert_row_bytes(w->layer[il + 1u].ffn_down_exps) * DS4_N_EMBD);
+                    (void)ds4_gpu_stream_expert_cache_prefetch(&current, more ? &next : NULL);
+                }
 #endif
 #ifdef __APPLE__
-            /* CUDA reads into its device cache: warming mmap would read twice. */
-            if (ok && il + 1u < (encoder_only ? 20u : DS4_N_LAYER) &&
-                (!g->encoder_resident || il + 1u >= 20))
-                ok = metal_graph_stream_prepare_start_if_needed(NULL, m, w, il + 1u, first_count,
-                        false, true, false, false, &prepare, 1);
+                /* CUDA reads into its device cache: warming mmap would read twice. */
+                if (ok && il + 1u < (encoder_only ? 20u : DS4_N_LAYER) &&
+                    (!g->encoder_resident || il + 1u >= 20))
+                    ok = metal_graph_stream_prepare_start_if_needed(NULL, m, w, il + 1u, first_count,
+                            false, true, false, false, &prepare, 1);
 #endif
+            }
         }
         const uint64_t ns_map = want_layer_timing ? ds4_profile_now() : 0;
         const double t_map = (profile && !ns_map) ? now_sec() : 0;
@@ -44523,6 +44620,10 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 }
             }
 #endif
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+            if (cache_sweep && off + count == total_count)
+                ds4_gpu_stream_prefill_stage_unpin(il);
+#endif
             if (ok && !encoder_only && off + count == total_count)
                 ok = ds41_prefill_seed(g, m, &w->layer[il], il, layer_freq, layer_weight_total);
             if (engram_prefetched && ds41_engram_layer(il) && off + count == total_count &&
@@ -44569,8 +44670,14 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 row.pre = g->rows_view[count - 1u].ffn_split;
             }
         }
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+        if (cache_sweep) ds4_gpu_stream_prefill_stage_release(il);
+#endif
         g->plan_rows = 0;
     }
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (cache_sweep) ds4_gpu_stream_prefill_stage_end();
+#endif
     if (!ds41_engram_prefetch_join(&engram_prefetch, !ok)) ok = false;
 #ifdef DS4_ROCM_BUILD
     if (g->streaming && !ds4_gpu_stream_expert_cache_release_layer_cache()) ok = false;
@@ -44579,7 +44686,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
     if (g->streaming) ds4_gpu_stream_expert_cache_prefetch_finish(true);
 #endif
     if (!metal_graph_stream_prepare_join_all(&prepare, 1)) ok = false;
-    if (g->streaming && !metal_graph_stream_map_decode_static_all(m, w)) ok = false;
+    if (g->streaming && !cache_sweep && !metal_graph_stream_map_decode_static_all(m, w)) ok = false;
     if (ok && !encoder_only) {
         ok = ds4_gpu_begin_commands() &&
              ds4_gpu_tensor_copy(g->residual, 0, row.residual, 0, (uint64_t)DS4_N_HC * DS4_N_EMBD * 4u) &&
