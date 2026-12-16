@@ -1167,7 +1167,7 @@ enum {
         DS4_METAL_STREAM_EXPERT_CACHE_MAX_LAYER *
         DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT,
     DS4_METAL_STREAM_EXPERT_CACHE_MAX_SLABS = 256,
-    DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS = 16,
+    DS4_METAL_STREAM_EXPERT_HOTNESS_DECAY_TOKENS = 64,
     DS4_METAL_STREAM_EXPERT_VALIDATE_WORDS = 16,
 };
 
@@ -10068,13 +10068,19 @@ static int ds4_gpu_stream_ffn_encode_level0(id<MTLComputeCommandEncoder> enc) {
     return 1;
 }
 
-static int ds4_gpu_stream_ffn_encode_level1(id<MTLCommandBuffer> cb, id<MTLBuffer> routed_mid) {
+static int ds4_gpu_stream_ffn_encode_level1_barrier(id<MTLCommandBuffer> cb, id<MTLBuffer> routed_mid) {
     if (!cb || !routed_mid || !g_stream_ffn.armed || g_stream_ffn.encoded) return 0;
     id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
     if (!enc || enc.dispatchType != MTLDispatchTypeConcurrent) return 0;
     id<MTLResource> barrier_resources[2] = { routed_mid, g_stream_ffn.mid_out_buf };
     [enc memoryBarrierWithResources:barrier_resources count:2u];
+    return 1;
+}
 
+static int ds4_gpu_stream_ffn_encode_level1_down(id<MTLCommandBuffer> cb) {
+    if (!cb || !g_stream_ffn.armed || g_stream_ffn.encoded) return 0;
+    id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+    if (!enc || enc.dispatchType != MTLDispatchTypeConcurrent) return 0;
     [enc setComputePipelineState:g_stream_ffn.down_pipeline];
     [enc setBytes:&g_stream_ffn.down_args length:sizeof(g_stream_ffn.down_args) atIndex:0];
     [enc setBuffer:g_stream_ffn.down_wbuf offset:g_stream_ffn.down_w_off atIndex:1];
@@ -16022,7 +16028,8 @@ static void ds4_gpu_stream_expert_cache_decay_route_hotness(void) {
         for (uint32_t expert = 0;
              expert < DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
              expert++) {
-            g_stream_expert_cache_route_hotness[layer][expert] >>= 1;
+            uint32_t h = g_stream_expert_cache_route_hotness[layer][expert];
+            g_stream_expert_cache_route_hotness[layer][expert] = h - (h >> 2);
         }
     }
 }
@@ -16078,13 +16085,13 @@ static void ds4_gpu_stream_expert_cache_note_selected_hotness(
         return;
     }
     ds4_gpu_stream_expert_cache_maybe_decay_route_hotness();
+    const uint32_t decode_boost = 8u;
     for (uint32_t i = 0; i < n_selected; i++) {
         if (selected_ids[i] < 0 ||
             selected_ids[i] >=
                 (int32_t)DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT) {
             continue;
         }
-        const uint32_t decode_boost = 16u;
         ds4_gpu_stream_expert_cache_note_route_hotness(
                 layer,
                 (uint32_t)selected_ids[i],
@@ -19019,7 +19026,7 @@ static void ds4_gpu_stream_expert_append_chunked_pread_task(
 enum {
     DS4_BG_WARM_RING_CAP     = 64u,
     DS4_BG_WARM_MAX_THREADS  = 12u,
-    DS4_BG_WARM_SLOT_RESERVE = 12u,
+    DS4_BG_WARM_SLOT_RESERVE = 2u,
     DS4_BG_WARM_ST_FREE      = 0u,
     DS4_BG_WARM_ST_QUEUED    = 1u,
     DS4_BG_WARM_ST_READING   = 2u,
@@ -19181,7 +19188,7 @@ static void *ds4_bg_warm_worker_main(void *arg) {
             while (pos < t->len) {
                 while (__atomic_load_n(&g_bg_warm_pause, __ATOMIC_ACQUIRE) > 0 &&
                        !__atomic_load_n(&g_bg_warm_stop, __ATOMIC_ACQUIRE)) {
-                    usleep(100);
+                    usleep(20);
                 }
                 if (__atomic_load_n(&g_bg_warm_stop, __ATOMIC_ACQUIRE)) {
                     ok = 0;
@@ -19214,7 +19221,7 @@ static void *ds4_bg_warm_worker_main(void *arg) {
 
 static int ds4_bg_warm_ensure_pool(void) {
     if (g_bg_warm_n_threads != 0u) return 1;
-    uint32_t n_threads = 8u;
+    uint32_t n_threads = 12u;
     const char *env_t = getenv("DS4_METAL_BG_WARM_THREADS");
     if (env_t && env_t[0]) {
         long v = strtol(env_t, NULL, 10);
@@ -19340,7 +19347,9 @@ static void ds4_bg_warm_pump(uint32_t max_claim, int32_t cur_layer_for_install) 
                 }
                 if (st != DS4_BG_WARM_ST_DONE_OK) continue;
                 if (cur_layer_for_install >= 0 &&
-                    (!allow_midtoken || slot->layer <= (uint32_t)cur_layer_for_install)) {
+                    (!allow_midtoken ||
+                     (slot->layer <= (uint32_t)cur_layer_for_install &&
+                      slot->layer + 5u > (uint32_t)cur_layer_for_install))) {
                     continue;
                 }
 
@@ -38800,7 +38809,7 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
         const uint64_t env_gen = ds4_env_generation();
         if (fast_iq2_mode < 0 || fast_iq2_gen != env_gen) {
             const char *e = getenv("DS4_METAL_IQ2_FAST_MODE");
-            fast_iq2_mode = (e && *e) ? atoi(e) : 3;
+            fast_iq2_mode = (e && *e) ? atoi(e) : 15;
             const char *en = getenv("DS4_METAL_IQ2_FAST_NSG");
             fast_iq2_nsg = (en && *en) ? atoi(en) : (fast_iq2_mode == 1 ? 2 : 4);
             if (fast_iq2_nsg != 1 && fast_iq2_nsg != 2 && fast_iq2_nsg != 4 && fast_iq2_nsg != 8) fast_iq2_nsg = 4;
@@ -38826,7 +38835,7 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
                 exec_nsg = (NSUInteger)fast_iq2_nsg;
                 exec_smem = 2048u;
             }
-        } else if (fast_iq2_mode >= 4 && fast_iq2_mode <= 14) {
+        } else if (fast_iq2_mode >= 4 && fast_iq2_mode <= 15) {
             const char *fn_name =
                 fast_iq2_mode == 4  ? "kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_exact_opt_nr4_const" :
                 fast_iq2_mode == 5  ? "kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_exact_opt_nr2_const" :
@@ -38838,17 +38847,20 @@ static int ds4_gpu_encode_mul_mv_addr_iq2_pair_swiglu_masked(
                 fast_iq2_mode == 11 ? "kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_exact_ilp_nr4_const" :
                 fast_iq2_mode == 12 ? "kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_exact_ilp_nr4_sram" :
                 fast_iq2_mode == 13 ? "kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_exact_ilp_nr1_const" :
-                                      "kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_exact_ilp_nr1_sram";
+                fast_iq2_mode == 14 ? "kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_exact_ilp_nr1_sram" :
+                                      "kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_h16_nr3";
             id<MTLComputePipelineState> opt_pso =
                 ds4_gpu_get_mul_mv_pipeline(fn_name, (int16_t)fast_iq2_nsg);
             if (opt_pso && opt_pso.maxTotalThreadsPerThreadgroup >= 32u * (NSUInteger)fast_iq2_nsg) {
                 exec_pipeline = opt_pso;
                 exec_nr0 = (fast_iq2_mode == 4 || fast_iq2_mode == 7 ||
                             fast_iq2_mode == 11 || fast_iq2_mode == 12) ? 4u :
+                           (fast_iq2_mode == 15) ? 3u :
                            (fast_iq2_mode == 5 || fast_iq2_mode == 6 ||
                             fast_iq2_mode == 9 || fast_iq2_mode == 10) ? 2u : 1u;
                 exec_nsg = (NSUInteger)fast_iq2_nsg;
-                exec_smem = (fast_iq2_mode == 6 || fast_iq2_mode == 7 ||
+                exec_smem = (fast_iq2_mode == 15) ? 4096u :
+                            (fast_iq2_mode == 6 || fast_iq2_mode == 7 ||
                              fast_iq2_mode == 10 || fast_iq2_mode == 12 ||
                              fast_iq2_mode == 14) ? 2048u : 0u;
             }
@@ -38965,8 +38977,8 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(
                 ds4_gpu_get_mul_mv_pipeline(fn_name, (int16_t)pfx_stream_nsg);
             if (pfx_pso && pfx_pso.maxTotalThreadsPerThreadgroup >= 32u * (NSUInteger)pfx_stream_nsg) {
                 exec_pipeline = pfx_pso;
-                exec_nr0 = (pfx_stream_mode == 1) ? 1u :
-                           (pfx_stream_mode == 2) ? 2u : 4u;
+                exec_nr0 = (pfx_stream_mode == 1 || pfx_stream_mode == 2 || pfx_stream_mode == 4)
+                    ? (NSUInteger)pfx_stream_mode : 4u;
                 exec_nsg = (NSUInteger)pfx_stream_nsg;
                 exec_smem = 0u;
             }
@@ -48519,7 +48531,7 @@ int ds4_gpu_routed_moe_one_tensor(
                         return 0;
                     }
                     if (stream_ffn_concurrent) {
-                        if (!ds4_gpu_stream_ffn_encode_level1(runahead_cb, midbuf)) {
+                        if (!ds4_gpu_stream_ffn_encode_level1_barrier(runahead_cb, midbuf)) {
                             ds4_gpu_close_batch_encoder();
                             g_batch_encoder_concurrent = NO;
                             return 0;
@@ -48546,6 +48558,16 @@ int ds4_gpu_routed_moe_one_tensor(
                         }
                         return 0;
                     }
+                    if (stream_ffn_concurrent) {
+                        /* Dispatch shared_down AFTER Q2_K in concurrent Level 1 so
+                         * Q2_K's longer 6-expert work starts immediately and overlaps
+                         * with shared_down instead of waiting behind it. */
+                        if (!ds4_gpu_stream_ffn_encode_level1_down(runahead_cb)) {
+                            ds4_gpu_close_batch_encoder();
+                            g_batch_encoder_concurrent = NO;
+                            return 0;
+                        }
+                    }
                     stream_expert_runahead_q2k_prefix_armed = use_q2k_prefix;
                     if (stream_ffn_concurrent) {
                         ds4_gpu_close_batch_encoder();
@@ -48558,9 +48580,9 @@ int ds4_gpu_routed_moe_one_tensor(
                     if (!runahead_flushed) return 0;
                     const int bg_wants = ds4_bg_warm_wants_slots();
                     ds4_gpu_stream_expert_cache_prelock_slots(
-                            bg_wants ? 36u : 8u, bg_wants ? 2u : 1u,
+                            bg_wants ? 64u : 8u, bg_wants ? 4u : 1u,
                             gate_expert_bytes, down_expert_bytes);
-                    ds4_bg_warm_pump(4u, (int32_t)layer_index);
+                    ds4_bg_warm_pump(8u, (int32_t)layer_index);
                     const uint32_t poll_target = g_router_poll_armed_seq;
                     const uint32_t poll_topk = g_router_poll_armed_top_k;
                     g_router_poll_armed_seq = 0;
