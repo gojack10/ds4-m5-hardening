@@ -17095,7 +17095,10 @@ void ds4_gpu_stream_expert_cache_extend_for_decode(void) {
 static int ds4_gpu_stream_expert_cache_release_decode_extension_keeping(
         uint32_t keep) {
     ds4_bg_warm_stop_and_drain();
-    if (g_stream_expert_cache_extension_active == 0) return 1;
+    if (g_stream_expert_cache_extension_active == 0 ||
+        keep >= g_stream_expert_cache_extension_active) {
+        return 1;
+    }
     const uint32_t base = ds4_gpu_stream_expert_cache_requested_budget();
     uint32_t kept = 0;
     for (uint32_t slab = 0;
@@ -17197,14 +17200,46 @@ int ds4_gpu_stream_expert_cache_release_decode_extension(void) {
 }
 
 int ds4_gpu_stream_expert_cache_release_decode_extension_for_prefill(void) {
-    if (g_stream_expert_cache_extension_active == 0 &&
-        g_stream_expert_cache_extension_prefill_keep != 0 &&
+    uint32_t keep = g_stream_expert_cache_extension_prefill_keep;
+    const uint32_t base = ds4_gpu_stream_expert_cache_requested_budget();
+    /* On a warm staged prefill (cache_sweep), extension slabs are already
+     * locked and staging buffers only hold uncached experts (~half a layer).
+     * Keep already-active extension slabs across the sweep when they fit
+     * comfortably in RAM so we avoid dropping and re-reading ~9 GiB. */
+    if (g_stream_expert_cache_extension_active != 0 &&
+        keep != 0 &&
         g_stream_expert_cache_decode_extension != 0 &&
-        ds4_gpu_stream_expert_cache_requested_budget() != 0 &&
+        keep < g_stream_expert_cache_decode_extension &&
+        base != 0 &&
+        ds4_gpu_stream_expert_slab_enabled() &&
+        g_stream_expert_cache_mlock_budget_cap == 0 &&
+        !g_stream_expert_cache_mlock_relief_applied &&
+        ds4_gpu_stream_prefill_stage_supported()) {
+        uint64_t slot_bytes = g_stream_expert_cache_slab_slot_bytes;
+        if (slot_bytes == 0 && g_stream_expert_cache_expert_bytes != 0) {
+            const uint64_t page = (uint64_t)getpagesize();
+            slot_bytes = page != 0 ?
+                round_up_u64(g_stream_expert_cache_expert_bytes, page) :
+                g_stream_expert_cache_expert_bytes;
+        }
+        const uint64_t sys_mem = ds4_gpu_system_memory_bytes();
+        if (slot_bytes != 0 && sys_mem != 0) {
+            const uint64_t total_slots = (uint64_t)base +
+                (uint64_t)g_stream_expert_cache_extension_active +
+                2ull * (uint64_t)DS4_METAL_STREAM_EXPERT_CACHE_MAX_EXPERT;
+            if (total_slots <= UINT64_MAX / slot_bytes &&
+                total_slots * slot_bytes <= (sys_mem / 4ull) * 3ull) {
+                keep = g_stream_expert_cache_extension_active;
+            }
+        }
+    }
+    if (g_stream_expert_cache_extension_active == 0 &&
+        keep != 0 &&
+        g_stream_expert_cache_decode_extension != 0 &&
+        base != 0 &&
         ds4_gpu_stream_expert_slab_enabled() &&
         g_stream_expert_cache_mlock_budget_cap == 0 &&
         !g_stream_expert_cache_mlock_relief_applied) {
-        uint32_t keep = g_stream_expert_cache_extension_prefill_keep;
         if (keep > g_stream_expert_cache_decode_extension) {
             keep = g_stream_expert_cache_decode_extension;
         }
@@ -17225,14 +17260,13 @@ int ds4_gpu_stream_expert_cache_release_decode_extension_for_prefill(void) {
                 g_stream_expert_cache_extension_active = aligned_keep;
                 fprintf(stderr,
                         "ds4: streaming expert cache prefill keep activated: %u -> %u experts\n",
-                        ds4_gpu_stream_expert_cache_requested_budget(),
+                        base,
                         ds4_gpu_stream_expert_cache_configured_budget());
                 return 1;
             }
         }
     }
-    return ds4_gpu_stream_expert_cache_release_decode_extension_keeping(
-            g_stream_expert_cache_extension_prefill_keep);
+    return ds4_gpu_stream_expert_cache_release_decode_extension_keeping(keep);
 }
 
 static int ds4_gpu_stream_expert_cache_is_protected(
