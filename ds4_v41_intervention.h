@@ -22,8 +22,21 @@ enum ds41_intervention_site {
     /* Independently defined: remove mean-HC component equally from all four
      * streams after layer rounding, then round the edited result to BF16 in
      * every path (including compact carry). This is not GLP equivalence. */
-    DS41_SITE_RESIDUAL_MEAN_EQUAL = 2
+    DS41_SITE_RESIDUAL_MEAN_EQUAL = 2,
+    /* GLP v3 hc_fold_pre_engram: one direction and layer mask drive both
+     * the attention output writer and the same layer's post-FFN fold. */
+    DS41_SITE_WRITER_AND_FOLD = DS41_SITE_WRITER | DS41_SITE_RESIDUAL_MEAN_EQUAL
 };
+
+static inline const char *ds41_site_name(uint32_t site) {
+    switch (site) {
+    case DS41_SITE_WRITER: return "writer";
+    case DS41_SITE_RESIDUAL_MEAN_EQUAL: return "residual";
+    case DS41_SITE_WRITER_AND_FOLD: return "writer+fold";
+    default: return NULL;
+    }
+}
+
 typedef struct {
     uint32_t site;
     uint64_t layers;
@@ -51,10 +64,14 @@ static inline int ds41_direction_read(FILE *fp, const unsigned char expected_sha
         ds41_read_le32(h + 16) != DS41_DIRECTION_WIDTH ||
         ds41_read_le32(h + 20) != 1) { why = "unsupported direction model/shape/rank/version"; goto fail; }
     uint32_t site = ds41_read_le32(h + 24);
-    if ((site != DS41_SITE_WRITER && site != DS41_SITE_RESIDUAL_MEAN_EQUAL) ||
-        ds41_read_le32(h + 28) != 0) { why = "unsupported direction site/mode"; goto fail; }
+    if (!ds41_site_name(site) || ds41_read_le32(h + 28) != 0) {
+        why = "unsupported direction site/mode"; goto fail;
+    }
     uint64_t layers = ds41_read_le32(h + 32) | (uint64_t)ds41_read_le32(h + 36) << 32;
-    if (!layers || layers >> DS41_DIRECTION_LAYERS) { why = "invalid direction layer mask"; goto fail; }
+    if (!layers || layers >> DS41_DIRECTION_LAYERS ||
+        (site == DS41_SITE_WRITER_AND_FOLD && (layers & 1))) {
+        why = "invalid direction layer mask"; goto fail;
+    }
     if (memcmp(h + 40, expected_sha256, 32)) { why = "direction model digest mismatch"; goto fail; }
     for (uint32_t layer = 0; layer < DS41_DIRECTION_LAYERS; layer++) {
         double norm = 0;

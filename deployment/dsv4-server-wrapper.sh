@@ -19,7 +19,7 @@ case "$desired" in
         model_id="deepseek-v4.1-flash"
         binary="$DS4_DIR/ds4-server"
         runtime="$DS4_DIR"
-        model="$MODEL_DIR/DeepSeek-V4.1-Flash-1017-Q2.gguf"
+        model="$MODEL_DIR/DeepSeek-V4.1-Flash-1214-IQ2_XXS-Q2_K-imatrix.gguf"
         ;;
     qwen|qwen3.8-flash-next)
         model_id="qwen3.8-flash-next"
@@ -71,8 +71,8 @@ case "$model_id" in
         exec "$binary" --chdir "$runtime" -m "$model" \
             --metal --ssd-streaming --power 100 \
             --ssd-streaming-cache-experts 64GB --ctx 1000000 \
-            --dir-steering-file "$STATE_DIR/adapters/pqhaz-1017-writer.ds41dir" \
-            --dir-steering-strength 2.5 --dir-steering-positive-only --block-reasoning-repeats \
+            --dir-steering-file "$STATE_DIR/adapters/msuiche-1214-writer-fold.ds41dir" \
+            --dir-steering-strength 1.0 --block-reasoning-repeats \
             --kv-disk-dir "$STATE_DIR/kv" --port "$PORT"
         ;;
     qwen3.8-flash-next)

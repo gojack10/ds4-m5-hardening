@@ -423,7 +423,8 @@ void ds4_session_free(ds4_session *s);
  * disables capture. Nonzero return means rejected/incomplete. */
 /* site 1: writer; site 2: independent residual mean/equal-stream removal,
  * after layer BF16 rounding and before the next layer's Engram addition;
- * nonzero residual edits are rounded back to BF16 in every execution path. */
+ * nonzero residual edits are rounded back to BF16 in every execution path.
+ * Site 3 applies both projections. Capture requires a single site. */
 int ds4_session_v41_configure(ds4_session *s, const char *path,
     const unsigned char model_sha256[32], uint32_t site, float alpha,
     uint32_t capture_pos, uint64_t capture_layers);

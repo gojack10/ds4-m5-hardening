@@ -17400,7 +17400,7 @@ static int server_verify_v41(server_config *cfg, ds4_engine *engine) {
         return 2;
     }
     fprintf(stderr, "ds4-server: verified V4.1 %s steering%s, strength %g (all slots)\n",
-            cfg->v41_site == DS41_SITE_WRITER ? "writer" : "residual",
+            ds41_site_name(cfg->v41_site),
             cfg->v41_positive_only ? " positive-only" : "", (double)cfg->v41_strength);
     return 0;
 }
@@ -17739,6 +17739,10 @@ static server_config parse_options(int argc, char **argv) {
                 exit(2);
             }
         } else if (!strcmp(arg, "--dir-steering-file")) {
+            if (c.engine.directional_steering_file) {
+                fprintf(stderr, "ds4-server: specify only one steering file\n");
+                exit(2);
+            }
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-strength")) {
             c.v41_strength = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);

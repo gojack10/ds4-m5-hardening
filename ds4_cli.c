@@ -2131,6 +2131,10 @@ static cli_config parse_options(int argc, char **argv) {
                 exit(2);
             }
         } else if (!strcmp(arg, "--dir-steering-file")) {
+            if (c.engine.directional_steering_file) {
+                fprintf(stderr, "ds4: specify only one steering file\n");
+                exit(2);
+            }
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-strength")) {
             c.v41_strength = parse_float_range(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);
@@ -2450,7 +2454,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         fprintf(stderr, "ds4: verified V4.1 %s steering, strength %g\n",
-                cfg.v41_site == DS41_SITE_WRITER ? "writer" : "residual", (double)cfg.v41_strength);
+                ds41_site_name(cfg.v41_site), (double)cfg.v41_strength);
     }
     if (ds4_think_mode_level(cfg.gen.think_mode) >= 0 && !ds4_engine_is_deepseek41(engine)) {
         fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 model\n");
