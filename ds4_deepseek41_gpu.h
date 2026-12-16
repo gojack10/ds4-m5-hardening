@@ -183,6 +183,16 @@ int ds4_gpu_dsv41_indexer_pack(ds4_gpu_tensor *packed,
 int ds4_gpu_dsv41_indexer_scores_bf16(ds4_gpu_tensor *scores, const ds4_gpu_tensor *q,
                                       const ds4_gpu_tensor *weights, const ds4_gpu_tensor *keys,
                                       uint32_t source_rows, uint32_t start, uint32_t ratio);
+int ds4_gpu_dsv41_indexer_score_and_topk_rows_exact(
+        ds4_gpu_tensor *selected_comp,
+        const ds4_gpu_tensor *index_q,
+        const ds4_gpu_tensor *index_weights,
+        const ds4_gpu_tensor *index_bf16,
+        uint32_t source_rows,
+        uint32_t start,
+        uint32_t ratio,
+        uint32_t n_rows,
+        uint32_t top_k);
 int ds4_gpu_dsv41_indexer_scores_packed(ds4_gpu_tensor *scores,
                                       const ds4_gpu_tensor *q,
                                       const ds4_gpu_tensor *weights,
@@ -250,6 +260,14 @@ int ds4_gpu_dsv41_project_pair_q8(ds4_gpu_tensor *out_a, ds4_gpu_tensor *out_b,
                                   const void *model_map, uint64_t model_size,
                                   uint64_t offset_a, uint64_t offset_b, uint32_t in_dim,
                                   uint32_t out_a_dim, uint32_t out_b_dim, const ds4_gpu_tensor *x);
+/* Fused q_a/kv Q8_0 pair projection + both RMS norms in one dispatch (Metal only). */
+int ds4_gpu_dsv41_project_pair_q8_norm(
+        ds4_gpu_tensor *out_a, ds4_gpu_tensor *out_b,
+        const void *model_map, uint64_t model_size,
+        uint64_t offset_a, uint64_t offset_b,
+        uint64_t norm_a_offset, uint64_t norm_b_offset,
+        uint32_t in_dim, uint32_t out_a_dim, uint32_t out_b_dim,
+        const ds4_gpu_tensor *x, float eps);
 /* The shared expert's SwiGLU input from the Q8_0 gate and up weights, as the
  * bf16 matvecs and the SwiGLU pass would produce it; gate/up are scratch. */
 int ds4_gpu_dsv41_shared_swiglu(ds4_gpu_tensor *mid, ds4_gpu_tensor *gate, ds4_gpu_tensor *up,
@@ -299,6 +317,14 @@ int ds4_gpu_dsv41_stream_ffn_start(
         uint32_t hc_sinkhorn_iters, float hc_eps, float hc_norm_eps);
 int ds4_gpu_dsv41_stream_ffn_finish(int *hc_done_out);
 void ds4_gpu_dsv41_stream_ffn_abort(void);
+int ds4_gpu_dsv41_attention_low_plain_bf16(ds4_gpu_tensor *low, const void *model_map, uint64_t model_size,
+                                           uint64_t out_a_offset, uint32_t group_dim, uint32_t rank,
+                                           uint32_t n_groups, const ds4_gpu_tensor *heads);
+int ds4_gpu_dsv41_matmul_expand_rows_prebf16(ds4_gpu_tensor *out_hc, const void *model_map, uint64_t model_size,
+                                             uint64_t weight_offset, uint32_t in_dim, uint32_t out_dim,
+                                             const ds4_gpu_tensor *x, const ds4_gpu_tensor *add,
+                                             const ds4_gpu_tensor *residual_hc, const ds4_gpu_tensor *split,
+                                             uint32_t n_hc, uint32_t rows);
 #endif
 /* Single-Mac decode: the block input's collapse and norm now, then its hyper-connection weights inside the query
  * projection's dispatch, which also ropes and stores the layer's KV row. 0 when DS4_GPU_V41_DEFERRED_HC is off. */

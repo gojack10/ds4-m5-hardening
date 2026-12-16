@@ -68,6 +68,11 @@ ds4_gpu_tensor *ds4_gpu_tensor_alloc_weights(uint64_t bytes);
 /* Model views and weights built at load skip hazard tracking (call before the model is mapped). */
 void ds4_gpu_set_model_untracked_default(int on);
 int ds4_gpu_weight_residency(ds4_gpu_tensor *const *tensors, uint32_t n);
+/* One-shot callback encoded into the SSD expert-miss command buffer before its
+ * pread event wait, to hide independent GPU work in the miss idle window.
+ * Return > 0 when work was encoded (auto-disarms), 0 to stay armed. */
+typedef int (*ds4_gpu_stream_miss_idle_work_fn)(void *ud);
+void ds4_gpu_set_stream_miss_idle_work(ds4_gpu_stream_miss_idle_work_fn fn, void *ud);
 #endif
 
 ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes);
@@ -2905,6 +2910,15 @@ int ds4_gpu_dsv41_hc_expand4_add_bf16_collapse_part_tensor(
         const ds4_gpu_tensor *residual_hc,
         const ds4_gpu_tensor *split);
 int ds4_gpu_matmul_q8_0_bf16in_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        ds4_gpu_tensor       *x,
+        uint64_t                n_tok);
+int ds4_gpu_matmul_q8_0_prebf16_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
         uint64_t                model_size,

@@ -423,6 +423,7 @@ struct ds4_engram_prefetch {
     float *out;
     bool ok;
     int error;
+    _Atomic bool done;
 #ifdef __APPLE__
     dispatch_group_t group;
 #else
@@ -435,6 +436,7 @@ static void prefetch_run(void *context) {
     ds4_engram_prefetch *p = context;
     p->ok = ds4_engram_read_batch(p->table, p->rows, p->tokens, p->stride, p->out);
     if (!p->ok) p->error = errno ? errno : EIO;
+    atomic_store_explicit(&p->done, true, memory_order_release);
 }
 
 #ifndef __APPLE__
@@ -605,6 +607,10 @@ void ds4_engram_warm_stop(ds4_engram_warm *w) {
     free(w);
 }
 
+bool ds4_engram_read_batch_ready(const ds4_engram_prefetch *p) {
+    return p && atomic_load_explicit(&p->done, memory_order_acquire) && p->ok;
+}
+
 bool ds4_engram_read_batch_finish(ds4_engram_prefetch *p) {
     if (!p) return false;
 #ifdef __APPLE__
@@ -634,7 +640,7 @@ struct ds4_engram_reader {
     pthread_cond_t work, done;
     bool active, shutdown;
     uint64_t generation;
-    unsigned completed[2];
+    _Atomic unsigned completed[2];
     int errors[2];
     ds4_engram_table tables[2];
     uint32_t ids[2][DS4_ENGRAM_COLS];
@@ -660,7 +666,9 @@ static void *read_token_thread(void *context) {
             const int error = ok ? 0 : errno ? errno : EIO;
             pthread_mutex_lock(&r->mutex);
             if (!r->errors[table]) r->errors[table] = error;
-            if (++r->completed[table] == TOKEN_READERS) {
+            const unsigned done = atomic_load_explicit(&r->completed[table], memory_order_relaxed) + 1u;
+            atomic_store_explicit(&r->completed[table], done, memory_order_release);
+            if (done == TOKEN_READERS) {
                 if (table == 1) r->active = false;
                 pthread_cond_broadcast(&r->done);
             }
@@ -724,7 +732,8 @@ bool ds4_engram_reader_start(ds4_engram_reader *r,
     memcpy(r->ids, ids, sizeof(r->ids));
     memset(r->errors, 0, sizeof(r->errors));
     r->out = out;
-    memset(r->completed, 0, sizeof(r->completed));
+    atomic_store_explicit(&r->completed[0], 0u, memory_order_relaxed);
+    atomic_store_explicit(&r->completed[1], 0u, memory_order_relaxed);
     r->generation++;
     r->active = true;
     pthread_cond_broadcast(&r->work);
@@ -732,15 +741,22 @@ bool ds4_engram_reader_start(ds4_engram_reader *r,
     return true;
 }
 
+bool ds4_engram_reader_ready(const ds4_engram_reader *r, unsigned table) {
+    if (!r || table >= 2) return false;
+    return atomic_load_explicit(&r->completed[table], memory_order_acquire) == TOKEN_READERS &&
+           r->errors[table] == 0;
+}
+
 bool ds4_engram_reader_wait(ds4_engram_reader *r, unsigned table) {
     if (!r || table >= 2) { errno = EINVAL; return false; }
     pthread_mutex_lock(&r->mutex);
-    if (!r->active && !r->completed[1]) {
+    if (!r->active && !atomic_load_explicit(&r->completed[1], memory_order_relaxed)) {
         pthread_mutex_unlock(&r->mutex);
         errno = EINVAL;
         return false;
     }
-    while (r->completed[table] < TOKEN_READERS) pthread_cond_wait(&r->done, &r->mutex);
+    while (atomic_load_explicit(&r->completed[table], memory_order_relaxed) < TOKEN_READERS)
+        pthread_cond_wait(&r->done, &r->mutex);
     const int error = r->errors[table];
     pthread_mutex_unlock(&r->mutex);
     if (error) errno = error;

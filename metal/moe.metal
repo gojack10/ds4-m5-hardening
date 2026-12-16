@@ -3634,6 +3634,90 @@ kernel void kernel_dsv4_attn_out_low_q8_0_f32_bf_rows2_tok4(
         args0, src0_cur, src1_cur, dst_cur, tgpig, tiisg, sgitg);
 }
 
+kernel void kernel_dsv4_attn_out_low_q8_0_f32_shmem_r32_tok8(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int idx = (int)tgpig.z;
+    tgpig.z = 0;
+
+    device const char * src0_cur = src0s + (uint64_t)idx * args.nb02;
+    device const char * src1_cur = src1  + (uint64_t)idx * args.nb11;
+    device       char * dst_cur  = dst   + (uint64_t)idx * (uint64_t)args.ne0 * sizeof(float);
+
+    ds4_metal_args_mul_mv args0 = {
+        args.ne00, args.ne01, 1,
+        args.nb00, args.nb01, args.nb02, args.nb02,
+        args.ne10, args.nei1, 1,
+        args.nb10, args.nb12, args.nb12, args.nb12,
+        args.ne1 * args.ne0, args.nei1, 4, 1, 1,
+    };
+
+    kernel_mul_mv_q8_0_f32_shmem_tile_impl<4, 8, thread ds4_metal_args_mul_mv &, false, false>(
+        args0, src0_cur, src1_cur, dst_cur, shmem, tgpig, tiisg, sgitg);
+}
+
+kernel void kernel_dsv4_attn_out_low_q8_0_f32_shmem_r16_tok8(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int idx = (int)tgpig.z;
+    tgpig.z = 0;
+
+    device const char * src0_cur = src0s + (uint64_t)idx * args.nb02;
+    device const char * src1_cur = src1  + (uint64_t)idx * args.nb11;
+    device       char * dst_cur  = dst   + (uint64_t)idx * (uint64_t)args.ne0 * sizeof(float);
+
+    ds4_metal_args_mul_mv args0 = {
+        args.ne00, args.ne01, 1,
+        args.nb00, args.nb01, args.nb02, args.nb02,
+        args.ne10, args.nei1, 1,
+        args.nb10, args.nb12, args.nb12, args.nb12,
+        args.ne1 * args.ne0, args.nei1, 2, 1, 1,
+    };
+
+    kernel_mul_mv_q8_0_f32_shmem_tile_impl<2, 8, thread ds4_metal_args_mul_mv &, false, false>(
+        args0, src0_cur, src1_cur, dst_cur, shmem, tgpig, tiisg, sgitg);
+}
+
+kernel void kernel_dsv4_attn_out_low_q8_0_f32_shmem_r32_tok4(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int idx = (int)tgpig.z;
+    tgpig.z = 0;
+
+    device const char * src0_cur = src0s + (uint64_t)idx * args.nb02;
+    device const char * src1_cur = src1  + (uint64_t)idx * args.nb11;
+    device       char * dst_cur  = dst   + (uint64_t)idx * (uint64_t)args.ne0 * sizeof(float);
+
+    ds4_metal_args_mul_mv args0 = {
+        args.ne00, args.ne01, 1,
+        args.nb00, args.nb01, args.nb02, args.nb02,
+        args.ne10, args.nei1, 1,
+        args.nb10, args.nb12, args.nb12, args.nb12,
+        args.ne1 * args.ne0, args.nei1, 4, 1, 1,
+    };
+
+    kernel_mul_mv_q8_0_f32_shmem_tile_impl<4, 4, thread ds4_metal_args_mul_mv &, false, false>(
+        args0, src0_cur, src1_cur, dst_cur, shmem, tgpig, tiisg, sgitg);
+}
+
 /* DeepSeek V4.1 decode: the heads round to bf16 and take their inverse rope
  * as they load, as the standalone rope pass would have stored them. */
 kernel void kernel_dsv4_attn_out_low_q8_0_f32_rope(
@@ -3771,6 +3855,66 @@ kernel void kernel_dsv4_attn_out_low_q8_0_f32_static_nr2(
     if (tiisg == 0) {
         dst_f32[row0] = v0;
         dst_f32[row0 + 1u] = v1;
+    }
+}
+
+/* Same as kernel_dsv4_attn_out_low_q8_0_f32_static_nr2, rounding the 8,192 outputs to BF16
+ * once on write so attn_output_b (k256_nr2) does not redundantly round them 2,560 times. */
+kernel void kernel_dsv4_attn_out_low_q8_0_f32_static_nr2_bf16(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    (void)args;
+    const uint idx = tgpig.z;
+    const uint row0 = (tgpig.x * 4u + (uint)sgitg) * 2u;
+    if (row0 >= 1024u) return;
+
+    device const char * src0_cur = src0s + (uint64_t)idx * (1024ull * 4352ull);
+    device const float * x = (device const float *)(src1 + (uint64_t)idx * 16384ull);
+    device float * dst_f32 = (device float *)(dst + (uint64_t)idx * (1024ull * sizeof(float)));
+
+    device const block_q8_0 * w0 = (device const block_q8_0 *)(src0_cur + (uint64_t)row0 * 4352ull);
+    device const block_q8_0 * w1 = (device const block_q8_0 *)(src0_cur + (uint64_t)(row0 + 1u) * 4352ull);
+
+    const short ix = tiisg >> 2;
+    const short il = tiisg & 3;
+    float p0[4] = {0.f, 0.f, 0.f, 0.f};
+    float p1[4] = {0.f, 0.f, 0.f, 0.f};
+    for (short k = 0; k < 4; ++k) {
+        FOR_UNROLL (short s = 0; s < 4; ++s) {
+            const short ib = (k * 4 + s) * 8 + ix;
+            const uint x_off = (uint)(ib * 32 + il * 8);
+            const float4 yl0 = float4(*(device const packed_float4 *)(x + x_off));
+            const float4 yl1 = float4(*(device const packed_float4 *)(x + x_off + 4u));
+            const packed_char4 q0a = *(device const packed_char4 *)(w0[ib].qs + il * 8);
+            const packed_char4 q0b = *(device const packed_char4 *)(w0[ib].qs + il * 8 + 4);
+            const half d0 = w0[ib].d;
+            const packed_char4 q1a = *(device const packed_char4 *)(w1[ib].qs + il * 8);
+            const packed_char4 q1b = *(device const packed_char4 *)(w1[ib].qs + il * 8 + 4);
+            const half d1 = w1[ib].d;
+            float s0 = 0.f;
+            s0 += q0a.x * yl0.x; s0 += q0a.y * yl0.y; s0 += q0a.z * yl0.z; s0 += q0a.w * yl0.w;
+            s0 += q0b.x * yl1.x; s0 += q0b.y * yl1.y; s0 += q0b.z * yl1.z; s0 += q0b.w * yl1.w;
+            p0[s] += s0 * d0;
+            float s1 = 0.f;
+            s1 += q1a.x * yl0.x; s1 += q1a.y * yl0.y; s1 += q1a.z * yl0.z; s1 += q1a.w * yl0.w;
+            s1 += q1b.x * yl1.x; s1 += q1b.y * yl1.y; s1 += q1b.z * yl1.z; s1 += q1b.w * yl1.w;
+            p1[s] += s1 * d1;
+        }
+    }
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        p0[i] = simd_sum(p0[i]);
+        p1[i] = simd_sum(p1[i]);
+    }
+    const float v0 = simd_sum(tiisg < 4 ? p0[tiisg] : 0.f);
+    const float v1 = simd_sum(tiisg < 4 ? p1[tiisg] : 0.f);
+    if (tiisg == 0) {
+        dst_f32[row0] = ds4_bf16_round(v0);
+        dst_f32[row0 + 1u] = ds4_bf16_round(v1);
     }
 }
 
