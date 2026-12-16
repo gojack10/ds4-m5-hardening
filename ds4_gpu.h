@@ -2830,6 +2830,13 @@ int ds4_gpu_directional_steering_project_tensor(
 
 /* Metal-only V4.1 writer variant: project positive components only. */
 #if defined(__APPLE__)
+int ds4_gpu_directional_steering_project_bf16_tensor(
+        ds4_gpu_tensor       *x,
+        const ds4_gpu_tensor *directions,
+        uint32_t                layer,
+        uint32_t                width,
+        uint32_t                rows,
+        float                   scale);
 int ds4_gpu_directional_steering_positive_tensor(
         ds4_gpu_tensor       *x,
         const ds4_gpu_tensor *directions,
@@ -2838,6 +2845,15 @@ int ds4_gpu_directional_steering_positive_tensor(
         uint32_t                rows,
         float                   scale);
 int ds4_gpu_dsv41_writer_positive_expand4_tensor(
+        ds4_gpu_tensor       *out_hc,
+        const ds4_gpu_tensor *block_f32,
+        const ds4_gpu_tensor *directions,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *split,
+        uint32_t                layer,
+        uint32_t                width,
+        float                   scale);
+int ds4_gpu_dsv41_writer_project_expand4_tensor(
         ds4_gpu_tensor       *out_hc,
         const ds4_gpu_tensor *block_f32,
         const ds4_gpu_tensor *directions,
@@ -2856,6 +2872,38 @@ int ds4_gpu_dsv41_writer_positive_expand4_collapse_part_tensor(
         uint32_t                layer,
         uint32_t                width,
         float                   scale);
+int ds4_gpu_dsv41_writer_project_expand4_collapse_part_tensor(
+        ds4_gpu_tensor       *out_hc,
+        ds4_gpu_tensor       *collapsed_out,
+        const ds4_gpu_tensor *block_f32,
+        const ds4_gpu_tensor *directions,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *split,
+        uint32_t                layer,
+        uint32_t                width,
+        float                   scale);
+int ds4_gpu_ds41_residual_mean_equal_bf16(ds4_gpu_tensor *x,
+    const ds4_gpu_tensor *directions, ds4_gpu_tensor *capture,
+    uint32_t layer, uint32_t width, uint32_t rows, uint32_t capture_row,
+    float scale);
+int ds4_gpu_dsv41_hc_expand4_add_bf16_residual_fused(
+        ds4_gpu_tensor       *out_hc,
+        ds4_gpu_tensor       *collapsed_out,
+        const ds4_gpu_tensor *block_out,
+        const ds4_gpu_tensor *block_add,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *split,
+        const ds4_gpu_tensor *directions,
+        uint32_t                layer,
+        float                   scale,
+        int                     do_collapse);
+int ds4_gpu_dsv41_hc_expand4_add_bf16_collapse_part_tensor(
+        ds4_gpu_tensor       *out_hc,
+        ds4_gpu_tensor       *collapsed_out,
+        const ds4_gpu_tensor *block_out,
+        const ds4_gpu_tensor *block_add,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *split);
 int ds4_gpu_matmul_q8_0_bf16in_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
@@ -3198,6 +3246,11 @@ int ds4_gpu_routed_moe_one_tensor(
         const ds4_gpu_tensor *add_in,
         uint32_t                layer_index,
         bool                    force_resident);
+
+#ifdef __APPLE__
+typedef int (*ds4_gpu_routed_moe_overlap_fn)(void *ud);
+void ds4_gpu_set_routed_moe_overlap_work(ds4_gpu_routed_moe_overlap_fn fn, void *ud);
+#endif
 
 int ds4_gpu_routed_moe_batch_tensor(
         ds4_gpu_tensor       *out,

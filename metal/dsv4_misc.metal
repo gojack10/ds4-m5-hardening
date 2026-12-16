@@ -421,13 +421,14 @@ struct ds4_metal_args_dsv4_directional_steering_project {
 // dot(row, direction[layer]), then subtracts scale * direction * dot in-place.
 // Positive scales remove a concept direction; negative scales amplify it.  The
 // kernel is not used unless a steering file and nonzero scale are provided.
-kernel void kernel_dsv4_directional_steering_project_f32(
+template <bool ROUND_BF16>
+static inline void ds4_directional_steering_project_impl(
         constant ds4_metal_args_dsv4_directional_steering_project & args,
         device float *x,
         device const float *directions,
-        threadgroup float *scratch [[threadgroup(0)]],
-        uint row [[threadgroup_position_in_grid]],
-        uint tid [[thread_position_in_threadgroup]]) {
+        threadgroup float *scratch,
+        uint row,
+        uint tid) {
     if (row >= args.rows || args.width == 0) return;
 
     device float *xr = x + (uint64_t)row * args.width;
@@ -441,15 +442,57 @@ kernel void kernel_dsv4_directional_steering_project_f32(
     scratch[tid] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint step = nth >> 1; step > 0; step >>= 1) {
-        if (tid < step) scratch[tid] += scratch[tid + step];
+    if (nth == 256u) {
+        if (tid < 32u) {
+            #pragma clang fp reassociate(off)
+            const float s0 = scratch[tid] + scratch[tid + 128u];
+            const float s1 = scratch[tid + 64u] + scratch[tid + 192u];
+            const float s2 = scratch[tid + 32u] + scratch[tid + 160u];
+            const float s3 = scratch[tid + 96u] + scratch[tid + 224u];
+            const float a = s0 + s1;
+            const float b = s2 + s3;
+            float v = a + b;
+            v += simd_shuffle_down(v, 16u);
+            v += simd_shuffle_down(v, 8u);
+            v += simd_shuffle_down(v, 4u);
+            v += simd_shuffle_down(v, 2u);
+            v += simd_shuffle_down(v, 1u);
+            if (tid == 0u) scratch[0] = v;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        for (uint step = nth >> 1; step > 0; step >>= 1) {
+            if (tid < step) scratch[tid] += scratch[tid + step];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     const float coeff = args.scale * scratch[0];
     for (uint i = tid; i < args.width; i += nth) {
-        xr[i] -= coeff * dir[i];
+        float v = xr[i];
+        v -= coeff * dir[i];
+        xr[i] = ROUND_BF16 ? ds4_bf16_round(v) : v;
     }
+}
+
+kernel void kernel_dsv4_directional_steering_project_f32(
+        constant ds4_metal_args_dsv4_directional_steering_project & args,
+        device float *x,
+        device const float *directions,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]]) {
+    ds4_directional_steering_project_impl<false>(args, x, directions, scratch, row, tid);
+}
+
+kernel void kernel_dsv4_directional_steering_project_bf16(
+        constant ds4_metal_args_dsv4_directional_steering_project & args,
+        device float *x,
+        device const float *directions,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]]) {
+    ds4_directional_steering_project_impl<true>(args, x, directions, scratch, row, tid);
 }
 
 // Decode-only DS4 ratio-4 indexer score builder.  One threadgroup owns one
@@ -8007,14 +8050,15 @@ struct ds41_residual_args {
     uint32_t width, rows, layer, n_threads, capture_row;
     float scale;
 };
-kernel void kernel_ds41_residual_mean_equal(
+template <bool ROUND_BF16>
+static inline void ds41_residual_mean_equal_impl(
         constant ds41_residual_args &a,
         device float *x,
         device const float *directions,
         device float *capture,
-        threadgroup float *scratch [[threadgroup(0)]],
-        uint row [[threadgroup_position_in_grid]],
-        uint tid [[thread_position_in_threadgroup]]) {
+        threadgroup float *scratch,
+        uint row,
+        uint tid) {
     device float *xr = x + (uint64_t)row * 4 * a.width;
     device const float *d = directions + (uint64_t)a.layer * a.width;
     float dot = 0;
@@ -8026,14 +8070,62 @@ kernel void kernel_ds41_residual_mean_equal(
     }
     scratch[tid] = dot;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = a.n_threads >> 1; step; step >>= 1) {
-        if (tid < step) scratch[tid] += scratch[tid+step];
+    if (a.n_threads == 256u) {
+        if (tid < 32u) {
+            #pragma clang fp reassociate(off)
+            const float s0 = scratch[tid] + scratch[tid + 128u];
+            const float s1 = scratch[tid + 64u] + scratch[tid + 192u];
+            const float s2 = scratch[tid + 32u] + scratch[tid + 160u];
+            const float s3 = scratch[tid + 96u] + scratch[tid + 224u];
+            const float aa = s0 + s1;
+            const float bb = s2 + s3;
+            float v = aa + bb;
+            v += simd_shuffle_down(v, 16u);
+            v += simd_shuffle_down(v, 8u);
+            v += simd_shuffle_down(v, 4u);
+            v += simd_shuffle_down(v, 2u);
+            v += simd_shuffle_down(v, 1u);
+            if (tid == 0u) scratch[0] = v;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        for (uint step = a.n_threads >> 1; step; step >>= 1) {
+            if (tid < step) scratch[tid] += scratch[tid+step];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
     // Skip all stores at zero strength: even signed zeros remain unchanged.
     if (a.scale != 0) {
         float coefficient = a.scale * scratch[0];
-        for (uint j = tid; j < a.width; j += a.n_threads)
-            for (uint h = 0; h < 4; h++) xr[h*a.width+j] -= coefficient*d[j];
+        for (uint j = tid; j < a.width; j += a.n_threads) {
+            const float dj = d[j];
+            for (uint h = 0; h < 4; h++) {
+                float v = xr[h*a.width+j];
+                v -= coefficient * dj;
+                xr[h*a.width+j] = ROUND_BF16 ? ds4_bf16_round(v) : v;
+            }
+        }
     }
+}
+
+kernel void kernel_ds41_residual_mean_equal(
+        constant ds41_residual_args &a,
+        device float *x,
+        device const float *directions,
+        device float *capture,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]]) {
+    ds41_residual_mean_equal_impl<false>(a, x, directions, capture, scratch, row, tid);
+}
+
+kernel void kernel_ds41_residual_mean_equal_bf16(
+        constant ds41_residual_args &a,
+        device float *x,
+        device const float *directions,
+        device float *capture,
+        threadgroup float *scratch [[threadgroup(0)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_position_in_threadgroup]]) {
+    ds41_residual_mean_equal_impl<true>(a, x, directions, capture, scratch, row, tid);
 }

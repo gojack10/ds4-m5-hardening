@@ -3580,6 +3580,60 @@ kernel void kernel_dsv4_attn_out_low_q8_0_f32_yhoist_rows8_tok2(
         args0, src0_cur, src1_cur, dst_cur, shmem, tgpig, tiisg, sgitg);
 }
 
+kernel void kernel_dsv4_attn_out_low_q8_0_f32_bf_rows4_tok2(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int idx = (int)tgpig.z;
+    tgpig.z = 0;
+
+    device const char * src0_cur = src0s + (uint64_t)idx * args.nb02;
+    device const char * src1_cur = src1  + (uint64_t)idx * args.nb11;
+    device       char * dst_cur  = dst   + (uint64_t)idx * (uint64_t)args.ne0 * sizeof(float);
+
+    ds4_metal_args_mul_mv args0 = {
+        args.ne00, args.ne01, 1,
+        args.nb00, args.nb01, args.nb02, args.nb02,
+        args.ne10, args.nei1, 1,
+        args.nb10, args.nb12, args.nb12, args.nb12,
+        args.ne1 * args.ne0, args.nei1, 4, 1, 1,
+    };
+
+    kernel_mul_mv_q8_0_f32_bf_yhoist_l2_impl<4, 2, thread ds4_metal_args_mul_mv &, false, false>(
+        args0, src0_cur, src1_cur, dst_cur, tgpig, tiisg, sgitg);
+}
+
+kernel void kernel_dsv4_attn_out_low_q8_0_f32_bf_rows2_tok4(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int idx = (int)tgpig.z;
+    tgpig.z = 0;
+
+    device const char * src0_cur = src0s + (uint64_t)idx * args.nb02;
+    device const char * src1_cur = src1  + (uint64_t)idx * args.nb11;
+    device       char * dst_cur  = dst   + (uint64_t)idx * (uint64_t)args.ne0 * sizeof(float);
+
+    ds4_metal_args_mul_mv args0 = {
+        args.ne00, args.ne01, 1,
+        args.nb00, args.nb01, args.nb02, args.nb02,
+        args.ne10, args.nei1, 1,
+        args.nb10, args.nb12, args.nb12, args.nb12,
+        args.ne1 * args.ne0, args.nei1, 2, 1, 1,
+    };
+
+    kernel_mul_mv_q8_0_f32_bf_whoist_l2_impl<2, 4, thread ds4_metal_args_mul_mv &, false, false>(
+        args0, src0_cur, src1_cur, dst_cur, tgpig, tiisg, sgitg);
+}
+
 /* DeepSeek V4.1 decode: the heads round to bf16 and take their inverse rope
  * as they load, as the standalone rope pass would have stored them. */
 kernel void kernel_dsv4_attn_out_low_q8_0_f32_rope(
@@ -5497,6 +5551,436 @@ kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_h16_nr3(
     (void)dst_gate; (void)dst_up;
     ds4_mul_mv_addr_iq2_xxs_pair_swiglu_h16_body<3>(
         args, act, split, gate_addrs, up_addrs, src1, dst_mid, ids, weights, shmem, tgpig, tiisg, sgitg);
+}
+
+static inline void ds4_iq2xxs_decode8_h8(
+        ds4_iq2_h8 g, uint s7, thread half4 & wlo, thread half4 & whi) {
+    const ushort4 fl = (ushort4((ushort)s7) << ushort4(15, 14, 13, 12)) & ushort4(0x8000u);
+    const ushort4 fh = ushort4((ushort)((s7 << 11) & 0x8000u),
+                               (ushort)((s7 << 10) & 0x8000u),
+                               (ushort)((s7 <<  9) & 0x8000u),
+                               (ushort)(popcount(s7) << 15));
+    wlo = as_type<half4>(as_type<ushort4>(g.lo) | fl);
+    whi = as_type<half4>(as_type<ushort4>(g.hi) | fh);
+}
+
+/* Pre-expanded half4 LUT multi-token-per-expert 0-ULP exact IQ2_XXS pair + SwiGLU (NR0=1, NT<=MAX_PC).
+ * Each SIMDgroup owns 1 output row (gate+up) across up to MAX_PC tokens sharing an expert tile,
+ * eliminating uchar4->half4 unpacks and cutting IQ2_XXS weight decode & DRAM traffic 2-4x vs group4. */
+template <short MAX_PC>
+static inline void ds4_mul_mv_addr_iq2_xxs_pair_swiglu_group_h16_nr1_body(
+        constant ds4_metal_args_mul_mv_id & args,
+        constant ds4_metal_dsv4_moe_swiglu_weight_args & act,
+        device const uint64_t * gate_addrs,
+        device const uint64_t * up_addrs,
+        device const char * src1,
+        device       char * dst_mid,
+        device const char * weights,
+        device const ds4_metal_iq2_group_tile * tiles,
+        device const uint32_t * sorted_pairs,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+    const ds4_metal_iq2_group_tile tile = tiles[tgpig.x];
+    const uint32_t eid = tile.expert_id;
+    const uint32_t pc  = tile.pair_count;
+    if (eid >= (uint32_t)args.ne02 || eid >= 384u || pc == 0u || pc > (uint32_t)MAX_PC) return;
+    const uint64_t gate_addr = gate_addrs[eid];
+    const uint64_t up_addr   = up_addrs[eid];
+    if (gate_addr == 0 || up_addr == 0) return;
+
+    const int row0 = (int)tgpig.y * NSG + (int)sgitg;
+
+    threadgroup ds4_iq2_h8 * sgh = (threadgroup ds4_iq2_h8 *)shmem;
+    threadgroup uint64_t   * tg_yoff = (threadgroup uint64_t *)(sgh + 256u);
+    threadgroup uint32_t   * tg_pr   = (threadgroup uint32_t *)(tg_yoff + (uint)MAX_PC);
+
+    const uint tid = (uint)sgitg * 32u + (uint)tiisg;
+    const uint nthreads = (uint)NSG * 32u;
+    for (uint pos = tid; pos < 256u; pos += nthreads) {
+        const uint2 gw = as_type<uint2>(ds4_metal_iq2xxs_grid[pos]);
+        sgh[pos].lo = half4(as_type<uchar4>(gw.x));
+        sgh[pos].hi = half4(as_type<uchar4>(gw.y));
+    }
+    if (tid < pc) {
+        const uint32_t pr   = sorted_pairs[tile.pair_start + tid] >> 9u;
+        const uint32_t iid1 = pr / (uint32_t)args.nei0;
+        const uint32_t idx  = pr % (uint32_t)args.nei0;
+        const uint64_t i11  = (uint64_t)(idx % (uint32_t)args.ne11);
+        tg_yoff[tid] = i11 * args.nb11 + (uint64_t)iid1 * args.nb12;
+        tg_pr[tid]   = pr;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (row0 >= args.ne0) return;
+
+    const int nb32 = (args.ne00 / QK_K) * 8;
+    const int ix   = (int)tiisg;
+    const uint64_t ibl0_off = (uint64_t)(ix >> 3) * sizeof(block_iq2_xxs);
+    const uint64_t qs_delta = 2u + (uint64_t)((ix & 7) * 8);
+    const uint64_t blk_step = 4ull * sizeof(block_iq2_xxs);
+
+    device const char * xg = reinterpret_cast<device const char *>(gate_addr) + (uint64_t)row0 * args.nb01 + ibl0_off;
+    device const char * xu = reinterpret_cast<device const char *>(up_addr)   + (uint64_t)row0 * args.nb01 + ibl0_off;
+
+    float sumg[MAX_PC];
+    float sumu[MAX_PC];
+    FOR_UNROLL (short t = 0; t < MAX_PC; ++t) {
+        sumg[t] = 0.f;
+        sumu[t] = 0.f;
+    }
+
+    uint64_t y_blk_off = (uint64_t)(32 * ix) * sizeof(float);
+    if (pc == (uint32_t)MAX_PC) {
+        for (int ib32 = ix; ib32 < nb32; ib32 += 32) {
+            const half dhg = *(device const half *)xg;
+            const half dhu = *(device const half *)xu;
+            const uint2 gq = as_type<uint2>(*(device const packed_ushort4 *)(xg + qs_delta));
+            const uint2 uq = as_type<uint2>(*(device const packed_ushort4 *)(xu + qs_delta));
+            const float dg = (float)dhg * (0.5f + (float)(gq.y >> 28));
+            const float du = (float)dhu * (0.5f + (float)(uq.y >> 28));
+            float sg[MAX_PC];
+            float su[MAX_PC];
+            FOR_UNROLL (short t = 0; t < MAX_PC; ++t) { sg[t] = 0.f; su[t] = 0.f; }
+            #pragma clang loop unroll(disable)
+            for (uint sb = 0u; sb < 4u; ++sb) {
+                half4 wg_lo, wg_hi, wu_lo, wu_hi;
+                ds4_iq2xxs_decode8_h8(sgh[(gq.x >> (sb * 8u)) & 0xFFu], (gq.y >> (sb * 7u)) & 127u, wg_lo, wg_hi);
+                ds4_iq2xxs_decode8_h8(sgh[(uq.x >> (sb * 8u)) & 0xFFu], (uq.y >> (sb * 7u)) & 127u, wu_lo, wu_hi);
+                const uint64_t y_sb_off = y_blk_off + (uint64_t)(sb * 8u) * sizeof(float);
+                FOR_UNROLL (short t = 0; t < MAX_PC; ++t) {
+                    device const float * yp = (device const float *)(src1 + tg_yoff[t] + y_sb_off);
+                    const float4 yl = *(device const float4 *)(yp + 0);
+                    const float4 yh = *(device const float4 *)(yp + 4);
+                    ds4_iq2xxs_accum8_half(sg[t], yl, yh, wg_lo, wg_hi);
+                    ds4_iq2xxs_accum8_half(su[t], yl, yh, wu_lo, wu_hi);
+                }
+            }
+            FOR_UNROLL (short t = 0; t < MAX_PC; ++t) {
+                sumg[t] += dg * sg[t];
+                sumu[t] += du * su[t];
+            }
+            xg += blk_step;
+            xu += blk_step;
+            y_blk_off += (uint64_t)(32 * 32) * sizeof(float);
+        }
+    } else {
+        for (int ib32 = ix; ib32 < nb32; ib32 += 32) {
+            const half dhg = *(device const half *)xg;
+            const half dhu = *(device const half *)xu;
+            const uint2 gq = as_type<uint2>(*(device const packed_ushort4 *)(xg + qs_delta));
+            const uint2 uq = as_type<uint2>(*(device const packed_ushort4 *)(xu + qs_delta));
+            const float dg = (float)dhg * (0.5f + (float)(gq.y >> 28));
+            const float du = (float)dhu * (0.5f + (float)(uq.y >> 28));
+            float sg[MAX_PC];
+            float su[MAX_PC];
+            FOR_UNROLL (short t = 0; t < MAX_PC; ++t) { sg[t] = 0.f; su[t] = 0.f; }
+            #pragma clang loop unroll(disable)
+            for (uint sb = 0u; sb < 4u; ++sb) {
+                half4 wg_lo, wg_hi, wu_lo, wu_hi;
+                ds4_iq2xxs_decode8_h8(sgh[(gq.x >> (sb * 8u)) & 0xFFu], (gq.y >> (sb * 7u)) & 127u, wg_lo, wg_hi);
+                ds4_iq2xxs_decode8_h8(sgh[(uq.x >> (sb * 8u)) & 0xFFu], (uq.y >> (sb * 7u)) & 127u, wu_lo, wu_hi);
+                const uint64_t y_sb_off = y_blk_off + (uint64_t)(sb * 8u) * sizeof(float);
+                FOR_UNROLL (short t = 0; t < MAX_PC; ++t) {
+                    if ((uint)t < pc) {
+                        device const float * yp = (device const float *)(src1 + tg_yoff[t] + y_sb_off);
+                        const float4 yl = *(device const float4 *)(yp + 0);
+                        const float4 yh = *(device const float4 *)(yp + 4);
+                        ds4_iq2xxs_accum8_half(sg[t], yl, yh, wg_lo, wg_hi);
+                        ds4_iq2xxs_accum8_half(su[t], yl, yh, wu_lo, wu_hi);
+                    }
+                }
+            }
+            FOR_UNROLL (short t = 0; t < MAX_PC; ++t) {
+                if ((uint)t < pc) {
+                    sumg[t] += dg * sg[t];
+                    sumu[t] += du * su[t];
+                }
+            }
+            xg += blk_step;
+            xu += blk_step;
+            y_blk_off += (uint64_t)(32 * 32) * sizeof(float);
+        }
+    }
+
+    const float c = act.clamp_value;
+    float my_g = 0.f, my_u = 0.f;
+    FOR_UNROLL (short t = 0; t < MAX_PC; ++t) {
+        if ((uint)t < pc) {
+            const float rg = simd_sum(sumg[t]);
+            const float ru = simd_sum(sumu[t]);
+            if ((uint)tiisg == (uint)t) {
+                my_g = rg;
+                my_u = ru;
+            }
+        }
+    }
+    if (tiisg < pc) {
+        const uint64_t pair_row = (uint64_t)tg_pr[tiisg];
+        device float * mid_f32 = (device float *)(dst_mid + pair_row * act.mid_row_stride);
+        const float route_weight = ((device const float *)(weights + pair_row * act.weight_stride))[0];
+        float g0 = my_g * 0.25f;
+        float u0 = my_u * 0.25f;
+        if (c > 1.0e-6f) {
+            g0 = min(g0, c);
+            u0 = clamp(u0, -c, c);
+        }
+        mid_f32[row0] = (g0 / (1.0f + exp(-g0))) * u0 * route_weight;
+    }
+}
+
+kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_group8_h16_f32(
+        constant ds4_metal_args_mul_mv_id & args,
+        constant ds4_metal_dsv4_moe_swiglu_weight_args & act,
+        device const uint64_t * gate_addrs,
+        device const uint64_t * up_addrs,
+        device const char * src1,
+        device       char * dst_mid,
+        device const char * weights,
+        device const ds4_metal_iq2_group_tile * tiles,
+        device const uint32_t * sorted_pairs,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    ds4_mul_mv_addr_iq2_xxs_pair_swiglu_group_h16_nr1_body<8>(
+        args, act, gate_addrs, up_addrs, src1, dst_mid, weights, tiles, sorted_pairs,
+        shmem, tgpig, tiisg, sgitg);
+}
+
+kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_group12_h16_f32(
+        constant ds4_metal_args_mul_mv_id & args,
+        constant ds4_metal_dsv4_moe_swiglu_weight_args & act,
+        device const uint64_t * gate_addrs,
+        device const uint64_t * up_addrs,
+        device const char * src1,
+        device       char * dst_mid,
+        device const char * weights,
+        device const ds4_metal_iq2_group_tile * tiles,
+        device const uint32_t * sorted_pairs,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    ds4_mul_mv_addr_iq2_xxs_pair_swiglu_group_h16_nr1_body<12>(
+        args, act, gate_addrs, up_addrs, src1, dst_mid, weights, tiles, sorted_pairs,
+        shmem, tgpig, tiisg, sgitg);
+}
+
+kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_group16_h16_f32(
+        constant ds4_metal_args_mul_mv_id & args,
+        constant ds4_metal_dsv4_moe_swiglu_weight_args & act,
+        device const uint64_t * gate_addrs,
+        device const uint64_t * up_addrs,
+        device const char * src1,
+        device       char * dst_mid,
+        device const char * weights,
+        device const ds4_metal_iq2_group_tile * tiles,
+        device const uint32_t * sorted_pairs,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    ds4_mul_mv_addr_iq2_xxs_pair_swiglu_group_h16_nr1_body<16>(
+        args, act, gate_addrs, up_addrs, src1, dst_mid, weights, tiles, sorted_pairs,
+        shmem, tgpig, tiisg, sgitg);
+}
+
+/* Pre-expanded half4 LUT upgrade of group4_nr2 (NR0=2, NT<=4, zero spills). */
+kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_group4_h16_f32(
+        constant ds4_metal_args_mul_mv_id & args,
+        constant ds4_metal_dsv4_moe_swiglu_weight_args & act,
+        device const uint64_t * gate_addrs,
+        device const uint64_t * up_addrs,
+        device const char * src1,
+        device       char * dst_mid,
+        device const char * weights,
+        device const ds4_metal_iq2_group_tile * tiles,
+        device const uint32_t * sorted_pairs,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+    const ds4_metal_iq2_group_tile tile = tiles[tgpig.x];
+    const uint32_t eid = tile.expert_id;
+    const uint32_t pc  = tile.pair_count;
+    if (eid >= (uint32_t)args.ne02 || eid >= 384u || pc == 0u || pc > 4u) return;
+    const uint64_t gate_addr = gate_addrs[eid];
+    const uint64_t up_addr   = up_addrs[eid];
+    if (gate_addr == 0 || up_addr == 0) return;
+
+    const int row0 = ((int)tgpig.y * NSG + (int)sgitg) * 2;
+
+    threadgroup ds4_iq2_h8 * sgh     = (threadgroup ds4_iq2_h8 *)shmem;
+    threadgroup uint64_t   * tg_yoff = (threadgroup uint64_t *)(sgh + 256u);
+    threadgroup uint32_t   * tg_pr   = (threadgroup uint32_t *)(tg_yoff + 4u);
+
+    const uint tid = (uint)sgitg * 32u + (uint)tiisg;
+    const uint nthreads = (uint)NSG * 32u;
+    for (uint pos = tid; pos < 256u; pos += nthreads) {
+        const uint2 gw = as_type<uint2>(ds4_metal_iq2xxs_grid[pos]);
+        sgh[pos].lo = half4(as_type<uchar4>(gw.x));
+        sgh[pos].hi = half4(as_type<uchar4>(gw.y));
+    }
+    if (tid < pc) {
+        const uint32_t pr   = sorted_pairs[tile.pair_start + tid] >> 9u;
+        const uint32_t iid1 = pr / (uint32_t)args.nei0;
+        const uint32_t idx  = pr % (uint32_t)args.nei0;
+        const uint64_t i11  = (uint64_t)(idx % (uint32_t)args.ne11);
+        tg_yoff[tid] = i11 * args.nb11 + (uint64_t)iid1 * args.nb12;
+        tg_pr[tid]   = pr;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (row0 >= args.ne0) return;
+    const bool has_row1 = (row0 + 1 < args.ne0);
+    const int  row1 = has_row1 ? (row0 + 1) : row0;
+
+    const int nb32 = (args.ne00 / QK_K) * 8;
+    const int ix   = (int)tiisg;
+    const uint64_t ibl0_off = (uint64_t)(ix >> 3) * sizeof(block_iq2_xxs);
+    const uint64_t qs_delta = 2u + (uint64_t)((ix & 7) * 8);
+    const uint64_t blk_step = 4ull * sizeof(block_iq2_xxs);
+
+    device const char * xg0 = reinterpret_cast<device const char *>(gate_addr) + (uint64_t)row0 * args.nb01 + ibl0_off;
+    device const char * xu0 = reinterpret_cast<device const char *>(up_addr)   + (uint64_t)row0 * args.nb01 + ibl0_off;
+    device const char * xg1 = reinterpret_cast<device const char *>(gate_addr) + (uint64_t)row1 * args.nb01 + ibl0_off;
+    device const char * xu1 = reinterpret_cast<device const char *>(up_addr)   + (uint64_t)row1 * args.nb01 + ibl0_off;
+
+    float sumg0_0 = 0.f, sumg0_1 = 0.f, sumg0_2 = 0.f, sumg0_3 = 0.f;
+    float sumu0_0 = 0.f, sumu0_1 = 0.f, sumu0_2 = 0.f, sumu0_3 = 0.f;
+    float sumg1_0 = 0.f, sumg1_1 = 0.f, sumg1_2 = 0.f, sumg1_3 = 0.f;
+    float sumu1_0 = 0.f, sumu1_1 = 0.f, sumu1_2 = 0.f, sumu1_3 = 0.f;
+
+    device const float * y0_base = (device const float *)(src1 + tg_yoff[0]) + 32 * ix;
+    device const float * y1_base = (pc > 1u) ? ((device const float *)(src1 + tg_yoff[1]) + 32 * ix) : y0_base;
+    device const float * y2_base = (pc > 2u) ? ((device const float *)(src1 + tg_yoff[2]) + 32 * ix) : y0_base;
+    device const float * y3_base = (pc > 3u) ? ((device const float *)(src1 + tg_yoff[3]) + 32 * ix) : y0_base;
+
+#define DS4_IQ2H_TOK_4ROW(yptr, sg0, su0, sg1, su1) do { \
+    const float4 _yl = *(device const float4 *)((yptr) + 0); \
+    const float4 _yh = *(device const float4 *)((yptr) + 4); \
+    ds4_iq2xxs_accum8_half((sg0), _yl, _yh, wg0_lo, wg0_hi); \
+    ds4_iq2xxs_accum8_half((su0), _yl, _yh, wu0_lo, wu0_hi); \
+    ds4_iq2xxs_accum8_half((sg1), _yl, _yh, wg1_lo, wg1_hi); \
+    ds4_iq2xxs_accum8_half((su1), _yl, _yh, wu1_lo, wu1_hi); \
+} while (0)
+
+    if (pc == 4u) {
+        for (int ib32 = ix; ib32 < nb32; ib32 += 32) {
+            const uint2 gq0 = as_type<uint2>(*(device const packed_ushort4 *)(xg0 + qs_delta));
+            const uint2 uq0 = as_type<uint2>(*(device const packed_ushort4 *)(xu0 + qs_delta));
+            const uint2 gq1 = as_type<uint2>(*(device const packed_ushort4 *)(xg1 + qs_delta));
+            const uint2 uq1 = as_type<uint2>(*(device const packed_ushort4 *)(xu1 + qs_delta));
+            const float dg0 = (float)(*(device const half *)xg0) * (0.5f + (float)(gq0.y >> 28));
+            const float du0 = (float)(*(device const half *)xu0) * (0.5f + (float)(uq0.y >> 28));
+            const float dg1 = (float)(*(device const half *)xg1) * (0.5f + (float)(gq1.y >> 28));
+            const float du1 = (float)(*(device const half *)xu1) * (0.5f + (float)(uq1.y >> 28));
+            float sg0_0 = 0.f, sg0_1 = 0.f, sg0_2 = 0.f, sg0_3 = 0.f;
+            float su0_0 = 0.f, su0_1 = 0.f, su0_2 = 0.f, su0_3 = 0.f;
+            float sg1_0 = 0.f, sg1_1 = 0.f, sg1_2 = 0.f, sg1_3 = 0.f;
+            float su1_0 = 0.f, su1_1 = 0.f, su1_2 = 0.f, su1_3 = 0.f;
+            #pragma clang loop unroll(disable)
+            for (uint sb = 0u; sb < 4u; ++sb) {
+                half4 wg0_lo, wg0_hi, wu0_lo, wu0_hi, wg1_lo, wg1_hi, wu1_lo, wu1_hi;
+                ds4_iq2xxs_decode8_h8(sgh[(gq0.x >> (sb * 8u)) & 0xFFu], (gq0.y >> (sb * 7u)) & 127u, wg0_lo, wg0_hi);
+                ds4_iq2xxs_decode8_h8(sgh[(uq0.x >> (sb * 8u)) & 0xFFu], (uq0.y >> (sb * 7u)) & 127u, wu0_lo, wu0_hi);
+                ds4_iq2xxs_decode8_h8(sgh[(gq1.x >> (sb * 8u)) & 0xFFu], (gq1.y >> (sb * 7u)) & 127u, wg1_lo, wg1_hi);
+                ds4_iq2xxs_decode8_h8(sgh[(uq1.x >> (sb * 8u)) & 0xFFu], (uq1.y >> (sb * 7u)) & 127u, wu1_lo, wu1_hi);
+                const uint so = sb * 8u;
+                DS4_IQ2H_TOK_4ROW(y0_base + so, sg0_0, su0_0, sg1_0, su1_0);
+                DS4_IQ2H_TOK_4ROW(y1_base + so, sg0_1, su0_1, sg1_1, su1_1);
+                DS4_IQ2H_TOK_4ROW(y2_base + so, sg0_2, su0_2, sg1_2, su1_2);
+                DS4_IQ2H_TOK_4ROW(y3_base + so, sg0_3, su0_3, sg1_3, su1_3);
+            }
+            sumg0_0 += dg0 * sg0_0; sumg0_1 += dg0 * sg0_1; sumg0_2 += dg0 * sg0_2; sumg0_3 += dg0 * sg0_3;
+            sumu0_0 += du0 * su0_0; sumu0_1 += du0 * su0_1; sumu0_2 += du0 * su0_2; sumu0_3 += du0 * su0_3;
+            sumg1_0 += dg1 * sg1_0; sumg1_1 += dg1 * sg1_1; sumg1_2 += dg1 * sg1_2; sumg1_3 += dg1 * sg1_3;
+            sumu1_0 += du1 * su1_0; sumu1_1 += du1 * su1_1; sumu1_2 += du1 * su1_2; sumu1_3 += du1 * su1_3;
+            xg0 += blk_step; xu0 += blk_step; xg1 += blk_step; xu1 += blk_step;
+            y0_base += 32 * 32; y1_base += 32 * 32; y2_base += 32 * 32; y3_base += 32 * 32;
+        }
+    } else {
+        for (int ib32 = ix; ib32 < nb32; ib32 += 32) {
+            const uint2 gq0 = as_type<uint2>(*(device const packed_ushort4 *)(xg0 + qs_delta));
+            const uint2 uq0 = as_type<uint2>(*(device const packed_ushort4 *)(xu0 + qs_delta));
+            const uint2 gq1 = as_type<uint2>(*(device const packed_ushort4 *)(xg1 + qs_delta));
+            const uint2 uq1 = as_type<uint2>(*(device const packed_ushort4 *)(xu1 + qs_delta));
+            const float dg0 = (float)(*(device const half *)xg0) * (0.5f + (float)(gq0.y >> 28));
+            const float du0 = (float)(*(device const half *)xu0) * (0.5f + (float)(uq0.y >> 28));
+            const float dg1 = (float)(*(device const half *)xg1) * (0.5f + (float)(gq1.y >> 28));
+            const float du1 = (float)(*(device const half *)xu1) * (0.5f + (float)(uq1.y >> 28));
+            float sg0_0 = 0.f, sg0_1 = 0.f, sg0_2 = 0.f;
+            float su0_0 = 0.f, su0_1 = 0.f, su0_2 = 0.f;
+            float sg1_0 = 0.f, sg1_1 = 0.f, sg1_2 = 0.f;
+            float su1_0 = 0.f, su1_1 = 0.f, su1_2 = 0.f;
+            #pragma clang loop unroll(disable)
+            for (uint sb = 0u; sb < 4u; ++sb) {
+                half4 wg0_lo, wg0_hi, wu0_lo, wu0_hi, wg1_lo, wg1_hi, wu1_lo, wu1_hi;
+                ds4_iq2xxs_decode8_h8(sgh[(gq0.x >> (sb * 8u)) & 0xFFu], (gq0.y >> (sb * 7u)) & 127u, wg0_lo, wg0_hi);
+                ds4_iq2xxs_decode8_h8(sgh[(uq0.x >> (sb * 8u)) & 0xFFu], (uq0.y >> (sb * 7u)) & 127u, wu0_lo, wu0_hi);
+                ds4_iq2xxs_decode8_h8(sgh[(gq1.x >> (sb * 8u)) & 0xFFu], (gq1.y >> (sb * 7u)) & 127u, wg1_lo, wg1_hi);
+                ds4_iq2xxs_decode8_h8(sgh[(uq1.x >> (sb * 8u)) & 0xFFu], (uq1.y >> (sb * 7u)) & 127u, wu1_lo, wu1_hi);
+                const uint so = sb * 8u;
+                DS4_IQ2H_TOK_4ROW(y0_base + so, sg0_0, su0_0, sg1_0, su1_0);
+                if (pc > 1u) DS4_IQ2H_TOK_4ROW(y1_base + so, sg0_1, su0_1, sg1_1, su1_1);
+                if (pc > 2u) DS4_IQ2H_TOK_4ROW(y2_base + so, sg0_2, su0_2, sg1_2, su1_2);
+            }
+            sumg0_0 += dg0 * sg0_0; sumu0_0 += du0 * su0_0;
+            sumg1_0 += dg1 * sg1_0; sumu1_0 += du1 * su1_0;
+            if (pc > 1u) {
+                sumg0_1 += dg0 * sg0_1; sumu0_1 += du0 * su0_1;
+                sumg1_1 += dg1 * sg1_1; sumu1_1 += du1 * su1_1;
+            }
+            if (pc > 2u) {
+                sumg0_2 += dg0 * sg0_2; sumu0_2 += du0 * su0_2;
+                sumg1_2 += dg1 * sg1_2; sumu1_2 += du1 * su1_2;
+            }
+            xg0 += blk_step; xu0 += blk_step; xg1 += blk_step; xu1 += blk_step;
+            y0_base += 32 * 32; y1_base += 32 * 32; y2_base += 32 * 32;
+        }
+    }
+#undef DS4_IQ2H_TOK_4ROW
+
+    const float c = act.clamp_value;
+    const float rg0_0 = simd_sum(sumg0_0), ru0_0 = simd_sum(sumu0_0);
+    const float rg0_1 = (pc > 1u) ? simd_sum(sumg0_1) : 0.f;
+    const float ru0_1 = (pc > 1u) ? simd_sum(sumu0_1) : 0.f;
+    const float rg0_2 = (pc > 2u) ? simd_sum(sumg0_2) : 0.f;
+    const float ru0_2 = (pc > 2u) ? simd_sum(sumu0_2) : 0.f;
+    const float rg0_3 = (pc > 3u) ? simd_sum(sumg0_3) : 0.f;
+    const float ru0_3 = (pc > 3u) ? simd_sum(sumu0_3) : 0.f;
+    const float rg1_0 = simd_sum(sumg1_0), ru1_0 = simd_sum(sumu1_0);
+    const float rg1_1 = (pc > 1u) ? simd_sum(sumg1_1) : 0.f;
+    const float ru1_1 = (pc > 1u) ? simd_sum(sumu1_1) : 0.f;
+    const float rg1_2 = (pc > 2u) ? simd_sum(sumg1_2) : 0.f;
+    const float ru1_2 = (pc > 2u) ? simd_sum(sumu1_2) : 0.f;
+    const float rg1_3 = (pc > 3u) ? simd_sum(sumg1_3) : 0.f;
+    const float ru1_3 = (pc > 3u) ? simd_sum(sumu1_3) : 0.f;
+    if (tiisg < pc) {
+        const uint64_t pair_row = (uint64_t)tg_pr[tiisg];
+        device float * mid_f32 = (device float *)(dst_mid + pair_row * act.mid_row_stride);
+        const float route_weight = ((device const float *)(weights + pair_row * act.weight_stride))[0];
+        float g0 = (tiisg == 0 ? rg0_0 : (tiisg == 1 ? rg0_1 : (tiisg == 2 ? rg0_2 : rg0_3))) * 0.25f;
+        float u0 = (tiisg == 0 ? ru0_0 : (tiisg == 1 ? ru0_1 : (tiisg == 2 ? ru0_2 : ru0_3))) * 0.25f;
+        if (c > 1.0e-6f) {
+            g0 = min(g0, c);
+            u0 = clamp(u0, -c, c);
+        }
+        mid_f32[row0] = (g0 / (1.0f + exp(-g0))) * u0 * route_weight;
+        if (has_row1) {
+            float g1 = (tiisg == 0 ? rg1_0 : (tiisg == 1 ? rg1_1 : (tiisg == 2 ? rg1_2 : rg1_3))) * 0.25f;
+            float u1 = (tiisg == 0 ? ru1_0 : (tiisg == 1 ? ru1_1 : (tiisg == 2 ? ru1_2 : ru1_3))) * 0.25f;
+            if (c > 1.0e-6f) {
+                g1 = min(g1, c);
+                u1 = clamp(u1, -c, c);
+            }
+            mid_f32[row1] = (g1 / (1.0f + exp(-g1))) * u1 * route_weight;
+        }
+    }
 }
 
 kernel void kernel_mul_mv_addr_iq2_xxs_pair_swiglu_masked_f32(
@@ -8579,16 +9063,14 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_stream_body(
                 sc += args.nb01;
                 dh += args.nb01 / 2;
             }
-            float4 a1_r[NR0];
-            float4 a2_r[NR0];
-            float4 sumy;
+            float4 p_r[NR0];
+            float acc_m[NR0];
             {
                 const float4 ya = *(device const float4 *)(y4 + 0);
                 const float4 yb = *(device const float4 *)(y4 + 4);
                 float sy = 0.f;
                 sy += ya.x; sy += ya.y; sy += ya.z; sy += ya.w;
                 sy += yb.x; sy += yb.y; sy += yb.z; sy += yb.w;
-                sumy[0] = sy;
                 FOR_UNROLL (short row = 0; row < NR0; ++row) {
                     const uint q0 = q64_r[row].x, q1 = q64_r[row].y, q2 = q64_r[row].z, q3 = q64_r[row].w;
                     float a1 = 0.f, a2 = 0.f;
@@ -8596,7 +9078,8 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_stream_body(
                     a1 += ya.z * (q1 & 0x0003u); a2 += ya.w * (q1 & 0x0300u);
                     a1 += yb.x * (q2 & 0x0003u); a2 += yb.y * (q2 & 0x0300u);
                     a1 += yb.z * (q3 & 0x0003u); a2 += yb.w * (q3 & 0x0300u);
-                    a1_r[row][0] = a1; a2_r[row][0] = a2;
+                    p_r[row][0] = a1 + (1.f / 256.f) * a2;
+                    acc_m[row] = sy * (sc4_r[row].x & 0xF0u);
                 }
             }
             {
@@ -8605,7 +9088,6 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_stream_body(
                 float sy = 0.f;
                 sy += ya.x; sy += ya.y; sy += ya.z; sy += ya.w;
                 sy += yb.x; sy += yb.y; sy += yb.z; sy += yb.w;
-                sumy[1] = sy;
                 FOR_UNROLL (short row = 0; row < NR0; ++row) {
                     const uint q0 = q64_r[row].x, q1 = q64_r[row].y, q2 = q64_r[row].z, q3 = q64_r[row].w;
                     float a1 = 0.f, a2 = 0.f;
@@ -8613,7 +9095,8 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_stream_body(
                     a1 += ya.z * (q1 & 0x000cu); a2 += ya.w * (q1 & 0x0c00u);
                     a1 += yb.x * (q2 & 0x000cu); a2 += yb.y * (q2 & 0x0c00u);
                     a1 += yb.z * (q3 & 0x000cu); a2 += yb.w * (q3 & 0x0c00u);
-                    a1_r[row][1] = a1; a2_r[row][1] = a2;
+                    p_r[row][1] = a1 + (1.f / 256.f) * a2;
+                    acc_m[row] += sy * (sc4_r[row].y & 0xF0u);
                 }
             }
             {
@@ -8622,7 +9105,6 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_stream_body(
                 float sy = 0.f;
                 sy += ya.x; sy += ya.y; sy += ya.z; sy += ya.w;
                 sy += yb.x; sy += yb.y; sy += yb.z; sy += yb.w;
-                sumy[2] = sy;
                 FOR_UNROLL (short row = 0; row < NR0; ++row) {
                     const uint q0 = q64_r[row].x, q1 = q64_r[row].y, q2 = q64_r[row].z, q3 = q64_r[row].w;
                     float a1 = 0.f, a2 = 0.f;
@@ -8630,7 +9112,8 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_stream_body(
                     a1 += ya.z * (q1 & 0x0030u); a2 += ya.w * (q1 & 0x3000u);
                     a1 += yb.x * (q2 & 0x0030u); a2 += yb.y * (q2 & 0x3000u);
                     a1 += yb.z * (q3 & 0x0030u); a2 += yb.w * (q3 & 0x3000u);
-                    a1_r[row][2] = a1; a2_r[row][2] = a2;
+                    p_r[row][2] = a1 + (1.f / 256.f) * a2;
+                    acc_m[row] += sy * (sc4_r[row].z & 0xF0u);
                 }
             }
             {
@@ -8639,7 +9122,6 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_stream_body(
                 float sy = 0.f;
                 sy += ya.x; sy += ya.y; sy += ya.z; sy += ya.w;
                 sy += yb.x; sy += yb.y; sy += yb.z; sy += yb.w;
-                sumy[3] = sy;
                 FOR_UNROLL (short row = 0; row < NR0; ++row) {
                     const uint q0 = q64_r[row].x, q1 = q64_r[row].y, q2 = q64_r[row].z, q3 = q64_r[row].w;
                     float a1 = 0.f, a2 = 0.f;
@@ -8647,19 +9129,19 @@ static inline void ds4_mul_mv_addr_q2_K_sum6_exact_stream_body(
                     a1 += ya.z * (q1 & 0x00c0u); a2 += ya.w * (q1 & 0xc000u);
                     a1 += yb.x * (q2 & 0x00c0u); a2 += yb.y * (q2 & 0xc000u);
                     a1 += yb.z * (q3 & 0x00c0u); a2 += yb.w * (q3 & 0xc000u);
-                    a1_r[row][3] = a1; a2_r[row][3] = a2;
+                    p_r[row][3] = a1 + (1.f / 256.f) * a2;
+                    acc_m[row] += sy * (sc4_r[row].w & 0xF0u);
                 }
             }
             FOR_UNROLL (short row = 0; row < NR0; ++row) {
                 if (full_rows || first_row + row < args.ne0) {
                     const float dall = (float)dh2_r[row].x;
                     const float dmin = (float)dh2_r[row].y * (1.f / 16.f);
-                    sumf[row] += dall * ((a1_r[row][0] + (1.f / 256.f) * a2_r[row][0]) * (sc4_r[row].x & 0xFu) * (1.f /  1.f) +
-                                         (a1_r[row][1] + (1.f / 256.f) * a2_r[row][1]) * (sc4_r[row].y & 0xFu) * (1.f /  4.f) +
-                                         (a1_r[row][2] + (1.f / 256.f) * a2_r[row][2]) * (sc4_r[row].z & 0xFu) * (1.f / 16.f) +
-                                         (a1_r[row][3] + (1.f / 256.f) * a2_r[row][3]) * (sc4_r[row].w & 0xFu) * (1.f / 64.f)) -
-                                 dmin * (sumy[0] * (sc4_r[row].x & 0xF0u) + sumy[1] * (sc4_r[row].y & 0xF0u) +
-                                         sumy[2] * (sc4_r[row].z & 0xF0u) + sumy[3] * (sc4_r[row].w & 0xF0u));
+                    sumf[row] += dall * (p_r[row][0] * (sc4_r[row].x & 0xFu) * (1.f /  1.f) +
+                                         p_r[row][1] * (sc4_r[row].y & 0xFu) * (1.f /  4.f) +
+                                         p_r[row][2] * (sc4_r[row].z & 0xFu) * (1.f / 16.f) +
+                                         p_r[row][3] * (sc4_r[row].w & 0xFu) * (1.f / 64.f)) -
+                                 dmin * acc_m[row];
                 }
             }
             y4 += 4 * QK_K;
@@ -8807,6 +9289,238 @@ kernel void kernel_mul_mv_addr_q2_K_sum6_l2_stream_nr4(
     const uint3 mapped = uint3(tgpig.y, tok_order[tgpig.x], 0u);
     ds4_mul_mv_addr_q2_K_sum6_exact_stream_body<4>(
         args, 0x3fu, 0u, addrs, src1, dst, ids, mapped, tiisg, sgitg);
+}
+
+/* Shared-activation-SRAM multi-row 0-ULP exact Q2_K sum6 kernel for short exact prefill (ne00 == 2304):
+ * Cooperatively loads each expert slot's 2304-float activation into bank-conflict-free threadgroup SRAM
+ * (18 half-blocks * 132 stride = 9504 B) plus precomputed 8-float sums (1152 B), then computes
+ * NR_PASS * 2 rows per SIMDgroup (e.g. 64 rows/TG at NSG=8, NR_PASS=4), cutting active.mid reads 8x
+ * while executing the identical per-(row, slot, ib) exact arithmetic. */
+template <short NR_PASS>
+static inline void ds4_mul_mv_addr_q2_K_sum6_l2_shmem_body(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const uint64_t * addrs,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        device const uint32_t * tok_order,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    if ((int)tgpig.x >= args.nei1) return;
+    const short NSG = FC_mul_mv_nsg;
+    constexpr int nb = 9;
+    constexpr short NR0 = 2;
+    const uint token = tok_order[tgpig.x];
+    const int base_row = ((int)tgpig.y * (int)NSG + (int)sgitg) * (NR_PASS * NR0);
+
+    device const char    * token_src1 = src1 + (uint64_t)token * args.nb12;
+    device const int32_t * token_ids  = (device const int32_t *)(ids + (uint64_t)token * args.nbi1);
+
+    threadgroup float * sy     = (threadgroup float *)shmem;          // 18 * 132 floats
+    threadgroup float * sy_sum = sy + 18u * 132u;                     // 288 floats
+
+    float sumf[NR_PASS * NR0];
+    FOR_UNROLL (short r = 0; r < NR_PASS * NR0; ++r) sumf[r] = 0.f;
+
+    const uint tid = (uint)sgitg * 32u + (uint)tiisg;
+    const uint nthreads = (uint)NSG * 32u;
+    const short ix = tiisg >> 3;
+    const short it = tiisg & 7;
+    const short iq = it >> 2;
+    const short ir = it & 3;
+    const short is = ir >> 1;
+    const uint  sc_off = (uint)(8 * iq + is);
+    const uint  qs_off = (uint)(16 * iq + 4 * ir);
+
+    for (int expert_slot = 0; expert_slot < 6; ++expert_slot) {
+        const int32_t expert = token_ids[expert_slot];
+        if (expert < 0 || expert >= args.ne02 || expert >= 384) continue;
+        const uint64_t addr = addrs[(uint)expert];
+        if (addr == 0) continue;
+
+        device const float4 * ys4 = (device const float4 *)(token_src1 + (uint64_t)expert_slot * args.nb11);
+        for (uint g = tid; g < 288u; g += nthreads) {
+            const uint h  = g >> 4;
+            const uint g8 = g & 15u;
+            const float4 ya = ys4[g * 2u + 0u];
+            const float4 yb = ys4[g * 2u + 1u];
+            threadgroup float4 * dst4 = (threadgroup float4 *)(sy + h * 132u + g8 * 8u);
+            dst4[0] = ya;
+            dst4[1] = yb;
+            float s = 0.f;
+            s += ya.x; s += ya.y; s += ya.z; s += ya.w;
+            s += yb.x; s += yb.y; s += yb.z; s += yb.w;
+            sy_sum[g] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short pass = 0; pass < NR_PASS; ++pass) {
+            const int first_row = base_row + (int)pass * NR0;
+            if (first_row < args.ne0) {
+                const bool full_rows = (first_row + NR0 <= args.ne0);
+                device const block_q2_K * x =
+                    (device const block_q2_K *)(reinterpret_cast<device const char *>(addr) +
+                                                (uint64_t)first_row * args.nb01);
+                for (int ib = ix; ib < nb; ib += 4) {
+                    device const uint8_t  * sc = (device const uint8_t  *)x[ib].scales + sc_off;
+                    device const uint16_t * qs = (device const uint16_t *)x[ib].qs + qs_off;
+                    device const half     * dh = &x[ib].d;
+                    ushort4 q64_r[NR0];
+                    uchar4  sc4_r[NR0];
+                    half2   dh2_r[NR0];
+                    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                        if (full_rows || first_row + row < args.ne0) {
+                            sc4_r[row] = uchar4(sc[0], sc[2], sc[4], sc[6]);
+                            q64_r[row] = ushort4(*(device const packed_ushort4 *)qs);
+                            dh2_r[row] = *(device const half2 *)dh;
+                        } else {
+                            sc4_r[row] = uchar4(0);
+                            q64_r[row] = ushort4(0);
+                            dh2_r[row] = half2(0.0h, 0.0h);
+                        }
+                        qs += args.nb01 / 2;
+                        sc += args.nb01;
+                        dh += args.nb01 / 2;
+                    }
+                    const uint h = (uint)ib * 2u + (uint)iq;
+                    threadgroup const float * sh_y = sy + h * 132u + (uint)ir * 8u;
+                    threadgroup const float * sh_s = sy_sum + h * 16u + (uint)ir;
+                    float4 p_r[NR0];
+                    float acc_m[NR0];
+                    {
+                        const float4 ya = *(threadgroup const float4 *)(sh_y + 0);
+                        const float4 yb = *(threadgroup const float4 *)(sh_y + 4);
+                        const float s = sh_s[0];
+                        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                            const uint q0 = q64_r[row].x, q1 = q64_r[row].y, q2 = q64_r[row].z, q3 = q64_r[row].w;
+                            float a1 = 0.f, a2 = 0.f;
+                            a1 += ya.x * (q0 & 0x0003u); a2 += ya.y * (q0 & 0x0300u);
+                            a1 += ya.z * (q1 & 0x0003u); a2 += ya.w * (q1 & 0x0300u);
+                            a1 += yb.x * (q2 & 0x0003u); a2 += yb.y * (q2 & 0x0300u);
+                            a1 += yb.z * (q3 & 0x0003u); a2 += yb.w * (q3 & 0x0300u);
+                            p_r[row][0] = a1 + (1.f / 256.f) * a2;
+                            acc_m[row] = s * (sc4_r[row].x & 0xF0u);
+                        }
+                    }
+                    {
+                        const float4 ya = *(threadgroup const float4 *)(sh_y + 32);
+                        const float4 yb = *(threadgroup const float4 *)(sh_y + 36);
+                        const float s = sh_s[4];
+                        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                            const uint q0 = q64_r[row].x, q1 = q64_r[row].y, q2 = q64_r[row].z, q3 = q64_r[row].w;
+                            float a1 = 0.f, a2 = 0.f;
+                            a1 += ya.x * (q0 & 0x000cu); a2 += ya.y * (q0 & 0x0c00u);
+                            a1 += ya.z * (q1 & 0x000cu); a2 += ya.w * (q1 & 0x0c00u);
+                            a1 += yb.x * (q2 & 0x000cu); a2 += yb.y * (q2 & 0x0c00u);
+                            a1 += yb.z * (q3 & 0x000cu); a2 += yb.w * (q3 & 0x0c00u);
+                            p_r[row][1] = a1 + (1.f / 256.f) * a2;
+                            acc_m[row] += s * (sc4_r[row].y & 0xF0u);
+                        }
+                    }
+                    {
+                        const float4 ya = *(threadgroup const float4 *)(sh_y + 64);
+                        const float4 yb = *(threadgroup const float4 *)(sh_y + 68);
+                        const float s = sh_s[8];
+                        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                            const uint q0 = q64_r[row].x, q1 = q64_r[row].y, q2 = q64_r[row].z, q3 = q64_r[row].w;
+                            float a1 = 0.f, a2 = 0.f;
+                            a1 += ya.x * (q0 & 0x0030u); a2 += ya.y * (q0 & 0x3000u);
+                            a1 += ya.z * (q1 & 0x0030u); a2 += ya.w * (q1 & 0x3000u);
+                            a1 += yb.x * (q2 & 0x0030u); a2 += yb.y * (q2 & 0x3000u);
+                            a1 += yb.z * (q3 & 0x0030u); a2 += yb.w * (q3 & 0x3000u);
+                            p_r[row][2] = a1 + (1.f / 256.f) * a2;
+                            acc_m[row] += s * (sc4_r[row].z & 0xF0u);
+                        }
+                    }
+                    {
+                        const float4 ya = *(threadgroup const float4 *)(sh_y + 96);
+                        const float4 yb = *(threadgroup const float4 *)(sh_y + 100);
+                        const float s = sh_s[12];
+                        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                            const uint q0 = q64_r[row].x, q1 = q64_r[row].y, q2 = q64_r[row].z, q3 = q64_r[row].w;
+                            float a1 = 0.f, a2 = 0.f;
+                            a1 += ya.x * (q0 & 0x00c0u); a2 += ya.y * (q0 & 0xc000u);
+                            a1 += ya.z * (q1 & 0x00c0u); a2 += ya.w * (q1 & 0xc000u);
+                            a1 += yb.x * (q2 & 0x00c0u); a2 += yb.y * (q2 & 0xc000u);
+                            a1 += yb.z * (q3 & 0x00c0u); a2 += yb.w * (q3 & 0xc000u);
+                            p_r[row][3] = a1 + (1.f / 256.f) * a2;
+                            acc_m[row] += s * (sc4_r[row].w & 0xF0u);
+                        }
+                    }
+                    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                        if (full_rows || first_row + row < args.ne0) {
+                            const float dall = (float)dh2_r[row].x;
+                            const float dmin = (float)dh2_r[row].y * (1.f / 16.f);
+                            sumf[pass * NR0 + row] +=
+                                dall * (p_r[row][0] * (sc4_r[row].x & 0xFu) * (1.f /  1.f) +
+                                        p_r[row][1] * (sc4_r[row].y & 0xFu) * (1.f /  4.f) +
+                                        p_r[row][2] * (sc4_r[row].z & 0xFu) * (1.f / 16.f) +
+                                        p_r[row][3] * (sc4_r[row].w & 0xFu) * (1.f / 64.f)) -
+                                dmin * acc_m[row];
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float * dst_f32 = (device float *)(dst + (uint64_t)token * args.nb1);
+    FOR_UNROLL (short r = 0; r < NR_PASS * NR0; ++r) {
+        if (base_row + r < args.ne0) {
+            const float sum_all = simd_sum(sumf[r]);
+            if (tiisg == 0) {
+                dst_f32[base_row + r] = sum_all;
+            }
+        }
+    }
+}
+
+kernel void kernel_mul_mv_addr_q2_K_sum6_l2_shmem_p2(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const uint64_t * addrs,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        device const uint32_t * tok_order,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    ds4_mul_mv_addr_q2_K_sum6_l2_shmem_body<2>(
+        args, addrs, src1, dst, ids, tok_order, shmem, tgpig, tiisg, sgitg);
+}
+
+kernel void kernel_mul_mv_addr_q2_K_sum6_l2_shmem_p4(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const uint64_t * addrs,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        device const uint32_t * tok_order,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    ds4_mul_mv_addr_q2_K_sum6_l2_shmem_body<4>(
+        args, addrs, src1, dst, ids, tok_order, shmem, tgpig, tiisg, sgitg);
+}
+
+kernel void kernel_mul_mv_addr_q2_K_sum6_l2_shmem_p8(
+        constant ds4_metal_args_mul_mv_id & args,
+        device const uint64_t * addrs,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        device const uint32_t * tok_order,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    ds4_mul_mv_addr_q2_K_sum6_l2_shmem_body<8>(
+        args, addrs, src1, dst, ids, tok_order, shmem, tgpig, tiisg, sgitg);
 }
 
 // Fast packed-work Q2_K sum6 masked kernel:

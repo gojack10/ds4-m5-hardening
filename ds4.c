@@ -41166,7 +41166,7 @@ typedef struct {
     uint32_t tp_world, tp_rank;
     bool tp_balanced_route;
     bool tp_gate_fused, shared_done, hc_attn_deferred, hc_ffn_deferred, scalar_decode, kv_stored;
-    bool kv_raw_logged, ffn_collapse_part_done;
+    bool kv_raw_logged, ffn_collapse_part_done, attn_collapse_part_done;
     bool low_unrounded;   /* TP: low's BF16 rounding is left to its kslice consumer */
     /* Metal: one decode step's RoPE coefficient table, valid for position rope_tab_pos - 1 while that step runs
      * (0: none). */
@@ -41953,6 +41953,8 @@ static bool ds41_hc_mix(ds41_gpu_graph *g, const ds4_model *m,
         }
     } else {
         g->hc_attn_deferred = false;
+        const bool part_done = g->attn_collapse_part_done;
+        g->attn_collapse_part_done = false;
         /* Only the single-node scalar path has a whole 1280->32768 query.
          * Its mixer output is not needed until after that query's attention. */
         if (g->scalar_decode && g->tp_world == 1 && !g->quality &&
@@ -41961,8 +41963,11 @@ static bool ds41_hc_mix(ds41_gpu_graph *g, const ds4_model *m,
             l->attn_q_b->type == DS4_TENSOR_Q8_0 && l->attn_q_b->dim[0] == 1280 &&
             l->attn_q_b->dim[1] == 32768 &&
             !getenv("DS4_METAL_Q8_MV_NSG") &&
-            ds4_gpu_dsv41_deferred_collapse(g->x, g->norm, residual, pre,
-                m->map, m->size, norm->abs_offset, DS4_RMS_EPS)) {
+            (part_done
+                ? ds4_gpu_dsv41_deferred_collapse_norm_only(g->x, g->norm,
+                    m->map, m->size, norm->abs_offset, DS4_RMS_EPS)
+                : ds4_gpu_dsv41_deferred_collapse(g->x, g->norm, residual, pre,
+                    m->map, m->size, norm->abs_offset, DS4_RMS_EPS))) {
             g->hc_attn_deferred = true;
             return true;
         }
@@ -42074,6 +42079,21 @@ static bool ds41_writer_hook(ds41_gpu_graph *g, ds4_gpu_tensor *x,
         layer, DS41_DIRECTION_WIDTH, rows, v->alpha);
 }
 
+static bool ds41_writer_hook_bf16(ds41_gpu_graph *g, ds4_gpu_tensor *x,
+                                  uint32_t layer, uint32_t start, uint32_t rows) {
+#if defined(__APPLE__)
+    ds41_intervention *v = g->intervention;
+    if (ds41_writer_enabled(g) && !v->writer_positive_only &&
+        v->directions && v->alpha != 0.0f && (v->layers & (UINT64_C(1) << layer)) &&
+        !ds41_writer_capture_here(g, layer, start, rows)) {
+        return ds4_gpu_directional_steering_project_bf16_tensor(x, v->directions,
+            layer, DS41_DIRECTION_WIDTH, rows, v->alpha);
+    }
+#endif
+    return ds41_writer_hook(g, x, layer, start, rows) &&
+        ds4_gpu_dsv41_quantize(x, DS41_DIRECTION_WIDTH, rows, DS4_V41_BF16);
+}
+
 static bool ds41_residual_hook(ds41_gpu_graph *g, ds4_gpu_tensor *x,
                                uint32_t layer, uint32_t start, uint32_t rows) {
     ds41_intervention *v = g->intervention;
@@ -42091,15 +42111,25 @@ static bool ds41_residual_hook(ds41_gpu_graph *g, ds4_gpu_tensor *x,
         if (!capture) return false;
     }
     const float scale = (v->layers & bit) ? v->alpha : 0;
+#if defined(__APPLE__)
+    const bool fused_bf16 = !capture && scale != 0;
+    bool ok = (!capture && scale == 0) || (fused_bf16 ?
+        ds4_gpu_ds41_residual_mean_equal_bf16(x, v->directions, capture,
+            layer, DS41_DIRECTION_WIDTH, rows, capture_row, scale) :
+        ds4_gpu_ds41_residual_mean_equal(x, v->directions, capture,
+            layer, DS41_DIRECTION_WIDTH, rows, capture_row, scale));
+#else
+    const bool fused_bf16 = false;
     bool ok = (!capture && scale == 0) ||
         ds4_gpu_ds41_residual_mean_equal(x, v->directions, capture,
             layer, DS41_DIRECTION_WIDTH, rows, capture_row, scale);
+#endif
     if (ok && capture) v->captured |= bit;
     ds4_gpu_tensor_free(capture);
     /* Compact wide-prefill carry stores BF16. Round edited residuals here in
      * every path so crossing a carry tile does not add a semantic boundary.
      * Zero strength skips both the edit and this extra rounding. */
-    if (ok && scale != 0)
+    if (ok && scale != 0 && !fused_bf16)
         ok = ds4_gpu_dsv41_quantize(x, DS41_DIRECTION_WIDTH * 4, rows, DS4_V41_BF16);
     return ok;
 }
@@ -42479,7 +42509,7 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
     if (ds41_writer_active_layer(g, il, g->pos, 1)) {
 #ifdef __APPLE__
         const ds41_intervention *v = g->intervention;
-        if (g->tp_world == 1 && v->writer_positive_only && v->directions &&
+        if (g->tp_world == 1 && v->directions &&
             v->alpha != 0.0f && !ds41_writer_capture_here(g, il, g->pos, 1) &&
             l->attn_output_b->type == DS4_TENSOR_Q8_0 &&
             !getenv("DS4_METAL_DISABLE_V41_WRITER_FUSED")) {
@@ -42493,13 +42523,19 @@ static bool ds41_attention(ds41_gpu_graph *g, const ds4_model *m,
                     l->attn_output_b->abs_offset, l->attn_output_b->dim[0],
                     l->attn_output_b->dim[1], g->low, 1)) return false;
             if (can_fuse_collapse &&
-                ds4_gpu_dsv41_writer_positive_expand4_collapse_part_tensor(g->after_attn, g->x,
-                    g->block, v->directions, g->residual, g->attn_split, il, DS4_N_EMBD, v->alpha)) {
+                (v->writer_positive_only
+                    ? ds4_gpu_dsv41_writer_positive_expand4_collapse_part_tensor(g->after_attn, g->x,
+                        g->block, v->directions, g->residual, g->attn_split, il, DS4_N_EMBD, v->alpha)
+                    : ds4_gpu_dsv41_writer_project_expand4_collapse_part_tensor(g->after_attn, g->x,
+                        g->block, v->directions, g->residual, g->attn_split, il, DS4_N_EMBD, v->alpha))) {
                 g->ffn_collapse_part_done = true;
                 return true;
             }
-            return ds4_gpu_dsv41_writer_positive_expand4_tensor(g->after_attn, g->block,
-                v->directions, g->residual, g->attn_split, il, DS4_N_EMBD, v->alpha);
+            return v->writer_positive_only
+                ? ds4_gpu_dsv41_writer_positive_expand4_tensor(g->after_attn, g->block,
+                    v->directions, g->residual, g->attn_split, il, DS4_N_EMBD, v->alpha)
+                : ds4_gpu_dsv41_writer_project_expand4_tensor(g->after_attn, g->block,
+                    v->directions, g->residual, g->attn_split, il, DS4_N_EMBD, v->alpha);
         }
 #endif
         return ds41_attention_low(g, m, l, (int)il, transformed) &&
@@ -43754,6 +43790,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
                                  : "DS4_METAL_DISABLE_V41_DECODE_QUEUE");
     const bool queued_head = queue_layers && logits && g->tp_world == 1 && !ds41_queued_head_off();
     g->scalar_decode = true;
+    g->attn_collapse_part_done = false;
     g->rope_tab_pos = 0;
 #ifdef __APPLE__
     if (logits && g->rope_tab && g->tp_world == 1 && !g->quality && !layer_resident &&
@@ -43788,10 +43825,50 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
         if (ok) {
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
             ok = ds41_graph_decode_layer(g, m, l, il, token);
+            if (ok) ok = ds41_residual_hook(g, g->residual, il, g->pos, 1);
+#elif defined(__APPLE__)
+            ok = ds41_graph_before_moe(g, m, l, il) && ds41_moe(g, m, l, il, (uint32_t)token);
+            if (ok) {
+                bool tail_done = false;
+                if (g->tp_world == 1 && g->shared_done && !g->quality && !g->imatrix &&
+                    il + 1u < DS4_N_LAYER) {
+                    const ds4_layer_weights *nl = &w->layer[il + 1u];
+                    const bool next_collapse = !ds41_engram_layer(il + 1u) && !g->dspark &&
+                        (!g->streaming || !getenv("DS4_METAL_DISABLE_V41_STREAM_DEFERRED_HC")) &&
+                        nl->hc_attn_fn->type == DS4_TENSOR_F16 && nl->attn_norm->type == DS4_TENSOR_F32 &&
+                        nl->attn_q_b->type == DS4_TENSOR_Q8_0 && nl->attn_q_b->dim[0] == 1280 &&
+                        nl->attn_q_b->dim[1] == 32768 && !getenv("DS4_METAL_Q8_MV_NSG");
+                    const ds41_intervention *v = g->intervention;
+                    const uint64_t bit = UINT64_C(1) << il;
+                    const bool res_capture = v && (v->site & DS41_SITE_RESIDUAL_MEAN_EQUAL) &&
+                        v->capture && (v->capture_layers & bit) && v->capture_pos == g->pos;
+                    const bool res_active = v && (v->site & DS41_SITE_RESIDUAL_MEAN_EQUAL) &&
+                        v->directions && v->alpha != 0.0f && (v->layers & bit);
+                    if (!res_capture && res_active &&
+                        ds4_gpu_dsv41_hc_expand4_add_bf16_residual_fused(
+                            g->residual, next_collapse ? g->x : NULL,
+                            g->routed, g->shared, g->after_attn, g->ffn_split,
+                            v->directions, il, v->alpha, next_collapse ? 1 : 0)) {
+                        g->shared_done = false;
+                        if (next_collapse) g->attn_collapse_part_done = true;
+                        tail_done = true;
+                    } else if (!res_capture && !res_active && next_collapse &&
+                        ds4_gpu_dsv41_hc_expand4_add_bf16_collapse_part_tensor(
+                            g->residual, g->x, g->routed, g->shared, g->after_attn, g->ffn_split)) {
+                        g->shared_done = false;
+                        g->attn_collapse_part_done = true;
+                        tail_done = true;
+                    }
+                }
+                if (!tail_done) {
+                    ok = ds41_graph_after_moe(g, m, l, il, il + 1u == DS4_N_LAYER) &&
+                         ds41_residual_hook(g, g->residual, il, g->pos, 1);
+                }
+            }
 #else
             ok = ds41_graph_layer(g, m, l, il, token);
-#endif
             if (ok) ok = ds41_residual_hook(g, g->residual, il, g->pos, 1);
+#endif
         }
         /* TP gates already submit ordered, bounded command buffers; they keep
          * the layer 13 drain. Drain before publishing the token to the CPU. */
@@ -43828,6 +43905,7 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
     }
     g->score_selected_blocks = false;
     g->scalar_decode = false;
+    g->attn_collapse_part_done = false;
     g->rope_tab_pos = 0;
     g->tp_gate_fused = false;
     for (uint32_t i = 0; i < 2; i++)
@@ -44561,8 +44639,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                     ok = ds4_gpu_dsv41_attention_output_batch(g->batch.block, g->batch.low,
                         m->map, m->size, l->attn_output_a->abs_offset, l->attn_output_b->abs_offset,
                         g->batch.heads, count) &&
-                        ds41_writer_hook(g, g->batch.block, il, start, count) &&
-                        ds4_gpu_dsv41_quantize(g->batch.block, DS4_N_EMBD, count, DS4_V41_BF16);
+                        ds41_writer_hook_bf16(g, g->batch.block, il, start, count);
                 } else if (ok) {
                     for (uint32_t t = 0; ok && t < count; t++) {
                         row.heads = g->rows_view[t].heads;
@@ -45046,6 +45123,24 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step_batch(ds41_gpu_graph *const *graphs
  * executes up to 800 tokens in one 40-layer pass using the exact scalar
  * reduction order of ds41_graph_step (0-ULP bit-identical) while reading
  * each missing routed expert at most once per layer. */
+typedef struct {
+    ds41_prefill_row *active;
+    const ds4_model *m;
+    const ds4_layer_weights *l;
+    uint32_t count;
+} ds41_exact_shared_overlap_ud;
+
+static int ds41_exact_shared_overlap_cb(void *vp) {
+    ds41_exact_shared_overlap_ud *u = (ds41_exact_shared_overlap_ud *)vp;
+    return ds4_gpu_dsv41_shared_swiglu(u->active->shared_mid, u->active->shared_gate, u->active->shared_up,
+               u->m->map, u->m->size, u->l->ffn_gate_shexp->abs_offset, u->l->ffn_up_shexp->abs_offset,
+               DS4_N_EMBD, DS4_N_FF_EXP, u->active->norm, DS4_SWIGLU_CLAMP_EXP, u->count) &&
+           ds4_gpu_dsv41_quantize(u->active->shared_mid, DS4_N_FF_EXP, u->count, DS4_V41_BF16) &&
+           ds4_gpu_matmul_q8_0_rows_exact_tensor(u->active->shared, u->m->map, u->m->size,
+               u->l->ffn_down_shexp->abs_offset, u->l->ffn_down_shexp->dim[0], u->l->ffn_down_shexp->dim[1],
+               u->active->shared_mid, u->count, 1);
+}
+
 static bool ds41_graph_short_prefill_exact(ds41_gpu_graph *g, const ds4_model *m,
                                            const ds4_weights *w, const int *tokens, uint32_t count) {
     if (!g->valid || count < 2u || count > g->prefill_cap || count > 800u ||
@@ -45070,14 +45165,20 @@ static bool ds41_graph_short_prefill_exact(ds41_gpu_graph *g, const ds4_model *m
     DS41_PREFILL_ROWS(DS41_EXACT_VIEW)
 #undef DS41_EXACT_VIEW
 
-    const float initial_pre[] = {1, 0, 0, 0};
-    if (ok) ok = ds4_gpu_begin_commands() != 0;
-    for (uint32_t t = 0; ok && t < count; t++) {
-        ok = ds4_gpu_tensor_write(g->rows_view[t].pre, 0, initial_pre, sizeof(initial_pre)) &&
-             ds4_gpu_embed_token_hc_tensor(g->rows_view[t].residual, m->map, m->size,
-                 w->token_embd->abs_offset, DS4_N_VOCAB, (uint32_t)tokens[t], DS4_N_EMBD, DS4_N_HC);
-    }
     if (ok) ok = ds4_gpu_tensor_write(g->prefill_tokens, 0, tokens, (uint64_t)count * sizeof(int32_t));
+    if (ok) ok = ds4_gpu_begin_commands() != 0;
+    if (ok) {
+        float *pre = calloc((size_t)count * DS4_N_HC, sizeof(float));
+        if (!pre) {
+            ok = false;
+        } else {
+            for (uint32_t t = 0; t < count; t++) pre[t * DS4_N_HC] = 1.0f;
+            ok = ds4_gpu_tensor_write(active.pre, 0, pre, (uint64_t)count * DS4_N_HC * sizeof(float)) &&
+                 ds4_gpu_embed_tokens_hc_tensor(active.residual, g->prefill_tokens, m->map, m->size,
+                     w->token_embd->abs_offset, DS4_N_VOCAB, count, DS4_N_EMBD, DS4_N_HC);
+            free(pre);
+        }
+    }
 
     const uint32_t previous = initial_start < 127u ? initial_start : 127u;
     const uint32_t raw_start = (initial_start - previous) % 128u;
@@ -45238,8 +45339,7 @@ static bool ds41_graph_short_prefill_exact(ds41_gpu_graph *g, const ds4_model *m
                  ds4_gpu_matmul_q8_0_rows_exact_tensor(active.block, m->map, m->size,
                      l->attn_output_b->abs_offset, l->attn_output_b->dim[0], l->attn_output_b->dim[1],
                      active.low, count, 0) &&
-                 ds41_writer_hook(g, active.block, il, initial_start, count) &&
-                 ds4_gpu_dsv41_quantize(active.block, DS4_N_EMBD, count, DS4_V41_BF16) &&
+                 ds41_writer_hook_bf16(g, active.block, il, initial_start, count) &&
                  ds4_gpu_hc_expand_split_tensor(active.after_attn, active.block, active.residual,
                      active.attn_split, DS4_N_EMBD, DS4_N_HC) &&
                  ds4_gpu_dsv41_quantize(active.after_attn, DS4_N_EMBD * DS4_N_HC, count, DS4_V41_BF16);
@@ -45260,32 +45360,36 @@ static bool ds41_graph_short_prefill_exact(ds41_gpu_graph *g, const ds4_model *m
             const uint64_t gate_row = routed_expert_row_bytes(l->ffn_gate_exps);
             const uint64_t down_row = routed_expert_row_bytes(l->ffn_down_exps);
             bool mid_f16 = false;
+            const bool overlap_shared = getenv("DS4_METAL_DISABLE_SHARED_SSD_OVERLAP") == NULL;
+            ds41_exact_shared_overlap_ud shared_ud = { &active, m, l, count };
             ok = ds4_gpu_dsv41_matmul_f32_rows(active.route_logits, m->map, m->size,
                      l->ffn_gate_inp->abs_offset, DS4_N_EMBD, DS4_N_EXPERT, active.norm, count) &&
                  ds4_gpu_dsv41_router_rows(active.selected, active.route_weights, active.route_probs,
                      active.route_logits, m->map, m->size, l->ffn_exp_probs_b->abs_offset,
-                     DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_EXPERT_WEIGHT_SCALE, count) &&
-                 ds4_gpu_dsv41_shared_swiglu(active.shared_mid, active.shared_gate, active.shared_up,
-                     m->map, m->size, l->ffn_gate_shexp->abs_offset, l->ffn_up_shexp->abs_offset,
-                     DS4_N_EMBD, DS4_N_FF_EXP, active.norm, DS4_SWIGLU_CLAMP_EXP, count) &&
-                 ds4_gpu_dsv41_quantize(active.shared_mid, DS4_N_FF_EXP, count, DS4_V41_BF16) &&
-                 ds4_gpu_matmul_q8_0_rows_exact_tensor(active.shared, m->map, m->size,
-                     l->ffn_down_shexp->abs_offset, l->ffn_down_shexp->dim[0], l->ffn_down_shexp->dim[1],
-                     active.shared_mid, count, 1) &&
-                 ds4_gpu_routed_moe_batch_tensor(active.routed, active.gate, active.up, active.mid,
-                     active.experts, m->map, m->size,
-                     l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
-                     l->ffn_gate_exps->type, l->ffn_down_exps->type,
-                     gate_row * DS4_N_FF_EXP, gate_row, down_row * DS4_N_EMBD, down_row,
-                     DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, active.selected, active.route_weights,
-                     DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, active.norm,
-                     il, count, &mid_f16, false) &&
-                 ds4_gpu_add_tensor(active.block, active.routed, active.shared, count * DS4_N_EMBD) &&
-                 ds4_gpu_dsv41_quantize(active.block, DS4_N_EMBD, count, DS4_V41_BF16) &&
-                 ds4_gpu_hc_expand_split_tensor(active.residual, active.block, active.after_attn,
-                     active.ffn_split, DS4_N_EMBD, DS4_N_HC) &&
-                 ds4_gpu_dsv41_quantize(active.residual, DS4_N_EMBD * DS4_N_HC, count, DS4_V41_BF16) &&
-                 ds41_residual_hook(g, active.residual, il, initial_start, count);
+                     DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_EXPERT_WEIGHT_SCALE, count);
+            if (ok && !overlap_shared) {
+                ok = ds41_exact_shared_overlap_cb(&shared_ud) != 0;
+            }
+            if (ok) {
+                if (overlap_shared) ds4_gpu_set_routed_moe_overlap_work(ds41_exact_shared_overlap_cb, &shared_ud);
+                ok = ds4_gpu_routed_moe_batch_tensor(active.routed, active.gate, active.up, active.mid,
+                         active.experts, m->map, m->size,
+                         l->ffn_gate_exps->abs_offset, l->ffn_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
+                         l->ffn_gate_exps->type, l->ffn_down_exps->type,
+                         gate_row * DS4_N_FF_EXP, gate_row, down_row * DS4_N_EMBD, down_row,
+                         DS4_N_EMBD, DS4_N_FF_EXP, DS4_N_EMBD, active.selected, active.route_weights,
+                         DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_SWIGLU_CLAMP_EXP, active.norm,
+                         il, count, &mid_f16, false);
+                if (overlap_shared) ds4_gpu_set_routed_moe_overlap_work(NULL, NULL);
+            }
+            if (ok) {
+                ok = ds4_gpu_add_tensor(active.block, active.routed, active.shared, count * DS4_N_EMBD) &&
+                     ds4_gpu_dsv41_quantize(active.block, DS4_N_EMBD, count, DS4_V41_BF16) &&
+                     ds4_gpu_hc_expand_split_tensor(active.residual, active.block, active.after_attn,
+                         active.ffn_split, DS4_N_EMBD, DS4_N_HC) &&
+                     ds4_gpu_dsv41_quantize(active.residual, DS4_N_EMBD * DS4_N_HC, count, DS4_V41_BF16) &&
+                     ds41_residual_hook(g, active.residual, il, initial_start, count);
+            }
         }
     }
 
