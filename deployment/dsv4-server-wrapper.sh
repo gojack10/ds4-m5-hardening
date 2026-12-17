@@ -57,8 +57,10 @@ case "$model_id" in
         export DS4_PROFILE_DIR="$STATE_DIR/profile"
         export DS4_ENGRAM_PARALLEL_DECODE=1
         # GiB the expert cache borrows during decode beyond the prefill
-        # reserve. 10 fills the engine's GPU working-set rule at --ctx 1000000.
-        export DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_EXTRA_GIB=10
+        # reserve. 10 filled the engine's GPU working-set rule at --ctx
+        # 1000000 (107.0 of ~107.5 GiB allocated under load on December 16);
+        # 7 leaves room for the ~0.9 GiB vision encoder plus about 2 GiB spare.
+        export DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_EXTRA_GIB=7
         # GiB of that borrowed cache a long prompt read leaves in place. The
         # read's memory peak sat 6-10 GiB under decode's on November 24.
         export DS4_METAL_STREAMING_DECODE_CACHE_EXTENSION_PREFILL_KEEP_GIB=8
@@ -73,6 +75,7 @@ case "$model_id" in
             --ssd-streaming-cache-experts 64GB --ctx 1000000 \
             --dir-steering-file "$STATE_DIR/adapters/msuiche-1214-writer-fold.ds41dir" \
             --dir-steering-strength 1.0 --block-reasoning-repeats \
+            --vision "$MODEL_DIR/DeepSeek-V4.1-Flash-1214-Vision.gguf" \
             --kv-disk-dir "$STATE_DIR/kv" --port "$PORT"
         ;;
     qwen3.8-flash-next)
