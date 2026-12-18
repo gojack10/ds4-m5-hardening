@@ -869,6 +869,7 @@ typedef struct {
     char *raw_body;
     char *prompt_text;
     char request_id[128];
+    char chat_id[129];
     char origin[64];
     unsigned char *prompt_trusted;
     bool prompt_ambiguous;
@@ -10631,6 +10632,7 @@ struct server_slot {
      * session. Its rendered text cannot be compared byte-wise with a
      * differently masked prompt, so the text tiers and disk cache stay off. */
     bool session_ambiguous;
+    char committed_chat[129]; /* Only a successfully delivered reply can be saved at idle. */
 
     job *assigned;
     job *running;
@@ -10780,9 +10782,9 @@ struct server {
     pthread_t decode_thread;
     int default_tokens;
     kv_disk_cache kv;
-    /* DeepSeek V4.1 keeps its checkpoint rows in one file that holds a single
-     * token history, so only the frontier live at shutdown is saved to it. */
-    bool kv_shutdown_only;
+    /* V4.1 shares one row file. Only explicit checkpoints and opted-in
+     * shutdowns may advance it, never automatic cold/continued/evict writes. */
+    bool kv_opt_in;
     tool_memory tool_mem;
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
@@ -12345,7 +12347,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                             const char *cache_text_key,
                                             const char *protected_sha) {
     if (!s || !slot) return false;
-    if (s->kv_shutdown_only && strcmp(reason, "shutdown") != 0) return false;
+    if (s->kv_opt_in && strcmp(reason, "shutdown") && strcmp(reason, "checkpoint")) return false;
     /* An ambiguous session cannot be keyed by its rendered bytes: the same
      * bytes tokenize differently when a spelling is syntax or content. */
     if (slot->session_ambiguous) return false;
@@ -12382,12 +12384,12 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                            NULL, 0, NULL, NULL);
 }
 
-static void kv_cache_store_current_protected(server *s, server_slot *slot,
+static bool kv_cache_store_current_protected(server *s, server_slot *slot,
                                              const char *reason,
                                              const char *protected_sha) {
-    if (!s || !slot) return;
+    if (!s || !slot) return false;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
-    if (!tokens) return;
+    if (!tokens) return false;
 
     char *visible_text = NULL;
     uint8_t visible_ext = 0;
@@ -12418,20 +12420,31 @@ static void kv_cache_store_current_protected(server *s, server_slot *slot,
      * key that payload by the visible protocol transcript, not by rendering the
      * hidden sampled tokens.  On load, DS4 restores the hidden KV payload and
      * tokenizes only the visible suffix that follows this key. */
-    if (visible_text) {
-        kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
-                                        visible_text, visible_ext, visible_key,
-                                        protected_sha);
-        free(visible_text);
-    } else {
-        kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
-                                        NULL, 0, NULL, protected_sha);
-    }
+    bool saved = kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
+                                                  visible_text, visible_ext, visible_key,
+                                                  protected_sha);
+    free(visible_text);
+    return saved;
 }
 
-static void kv_cache_store_current(server *s, server_slot *slot,
-                                   const char *reason) {
-    kv_cache_store_current_protected(s, slot, reason, NULL);
+/* A request from the proxy is for one chat, not for whichever prompt happens
+ * to be resident when it arrives. Only the serial worker consumes it, at a
+ * complete prompt before sampling or after a clean native close. A cancelled
+ * or short request leaves it for the next eligible boundary of that chat. */
+static void kv_checkpoint_requested_chat(server *s, server_slot *slot, const char *chat) {
+    if (!s->kv_opt_in || !s->terminal.supported || !chat[0] ||
+        !ds4_session_checkpoint_valid(slot->session) ||
+        ds4_session_pos(slot->session) < s->kv.opt.min_tokens) return;
+    int dir = ds4_freeze_open_dir();
+    if (dir < 0) return;
+    char requested[129];
+    bool wanted = ds4_freeze_read(dir, "kv-checkpoint", requested, sizeof(requested)) &&
+                  !strcmp(requested, chat) && unlinkat(dir, "kv-checkpoint", 0) == 0;
+    close(dir);
+    if (wanted && !kv_cache_store_current_protected(s, slot, "checkpoint", NULL)) {
+        server_log(DS4_LOG_WARNING, "ds4-server: requested KV checkpoint not saved at %d tokens",
+                   ds4_session_pos(slot->session));
+    }
 }
 
 #ifdef DS4_SERVER_TEST
@@ -15309,6 +15322,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
     if (!multimodal) kv_cache_maybe_store_continued(s, slot, true);
+    if (!multimodal && !j->req.prompt_ambiguous)
+        kv_checkpoint_requested_chat(s, slot, j->req.chat_id);
     const double prefill_duration = now_sec() - t0;
     server_log(DS4_LOG_PREFILL,
                "ds4-server: %s ctx=%s%s%s prompt done %.3fs",
@@ -16318,6 +16333,8 @@ decode_again:
         } else {
             thinking_live_clear(s, slot);
         }
+        if (strcmp(final_finish, "error") && !multimodal && !j->req.prompt_ambiguous)
+            snprintf(slot->committed_chat, sizeof(slot->committed_chat), "%s", j->req.chat_id);
     }
     usage_record_request_complete(s, &j->req, prompt_tokens, completion,
                                   final_finish, prefill_duration,
@@ -16406,6 +16423,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     if (ds4_freeze_dir() && s->terminal.supported)
         ds4_session_set_freeze_request(slot->session, j->req.request_id);
     ds4_session_set_cancel(slot->session, job_cancelled, j);
+    slot->committed_chat[0] = '\0';
     ds4_profile_request_begin(j->req.request_id);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
     ds4_profile_request_end();
@@ -16600,7 +16618,14 @@ static job *dequeue(server *s) {
         if (ds4_freeze_dir()) {
             if (!s->admitting && ds4_session_freeze_retiring(s->slots[0].session))
                 ds4_session_retirement_complete(s->slots[0].session);
-            ds4_terminal_poll(&s->terminal, !s->head && !s->admitting && !s->stopping);
+            if (ds4_terminal_poll(&s->terminal, !s->head && !s->admitting && !s->stopping) &&
+                s->kv_opt_in) {
+                /* The proxy still holds the lease and awaits fresh status.
+                 * Keep disk I/O out of the admission mutex. */
+                pthread_mutex_unlock(&s->mu);
+                kv_checkpoint_requested_chat(s, &s->slots[0], s->slots[0].committed_chat);
+                pthread_mutex_lock(&s->mu);
+            }
         }
         if (s->stopping || (s->head && !s->terminal.closed)) break;
         if (!ds4_freeze_dir()) pthread_cond_wait(&s->cv, &s->mu);
@@ -16680,6 +16705,7 @@ typedef struct {
     char method[8];
     char path[256];
     char request_id[128];
+    char chat_id[129];
     char origin[64];
     bool live_answer;
     char *body;
@@ -16774,6 +16800,8 @@ static bool read_http_request(int fd, http_request *r) {
 
     http_header_value(b.ptr, (size_t)hend, "X-Pi-Request-Id",
                       r->request_id, sizeof(r->request_id));
+    http_header_value(b.ptr, (size_t)hend, "X-Pi-Chat-Id",
+                      r->chat_id, sizeof(r->chat_id));
     http_header_value(b.ptr, (size_t)hend, "X-Pi-Origin",
                       r->origin, sizeof(r->origin));
     {
@@ -17156,6 +17184,7 @@ static void *client_main(void *arg) {
                                 ctx_size, &req, err, sizeof(err));
         if (ok) {
             snprintf(req.request_id, sizeof(req.request_id), "%s", hr.request_id);
+            snprintf(req.chat_id, sizeof(req.chat_id), "%s", hr.chat_id);
             snprintf(req.origin, sizeof(req.origin), "%s", hr.origin);
             req.live_answer = hr.live_answer;
         }
@@ -18008,12 +18037,12 @@ int main(int argc, char **argv) {
         char *rows = ds4_kvstore_path_join(s.kv.dir, "deepseek-v41.rows");
         for (int i = 0; i < s.slot_count; i++) {
             if (ds4_session_set_ds41_rows_path(s.slots[i].session, rows))
-                s.kv_shutdown_only = true;
+                s.kv_opt_in = true;
         }
         free(rows);
-        if (s.kv_shutdown_only) {
+        if (s.kv_opt_in) {
             server_log(DS4_LOG_KVCACHE,
-                       "ds4-server: kv cache saves at shutdown only; rows are appended to %s/deepseek-v41.rows",
+                       "ds4-server: opt-in KV checkpoints and shutdown saves append rows to %s/deepseek-v41.rows",
                        s.kv.dir);
         }
     }
@@ -18159,7 +18188,7 @@ int main(int argc, char **argv) {
 
     /* V4.1 writes its KV only when the chat it holds asked for that: the :8002
      * proxy leaves DS4_FREEZE_DIR/kv-save just before stopping the engine. */
-    const bool kv_save = s.kv.enabled && (!s.kv_shutdown_only || kv_cache_save_requested());
+    const bool kv_save = s.kv.enabled && (!s.kv_opt_in || kv_cache_save_requested());
     if (s.kv.enabled && !kv_save) {
         server_log(DS4_LOG_KVCACHE,
                    "ds4-server: kv cache not saved at shutdown; no chat asked for it");
@@ -18171,7 +18200,7 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_KVCACHE,
                    "ds4-server: persisting resident KV cache before shutdown slot=%d tokens=%d",
                    i, tokens->len);
-        kv_cache_store_current(&s, slot, "shutdown");
+        kv_cache_store_current_protected(&s, slot, "shutdown", NULL);
     }
     server_close_resources(&s);
     return 0;

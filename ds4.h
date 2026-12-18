@@ -716,6 +716,9 @@ uint64_t ds4_session_payload_bytes(ds4_session *s);
  * rest and load only beside that file. NULL restores self-contained payloads.
  * Returns whether the session now uses a row file. */
 bool ds4_session_set_ds41_rows_path(ds4_session *s, const char *path);
+/* A matching checkpoint file alone is insufficient when another history
+ * may have replaced its shared rows. Self-contained payloads need no rows. */
+bool ds4_session_disk_rows_current(ds4_session *s);
 int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
                               char *err, size_t errlen);
 int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,

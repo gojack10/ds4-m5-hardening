@@ -166,6 +166,7 @@ uint8_t ds4_kvstore_reason_code(const char *reason) {
     if (!strcmp(reason, "continued")) return DS4_KVSTORE_REASON_CONTINUED;
     if (!strcmp(reason, "evict")) return DS4_KVSTORE_REASON_EVICT;
     if (!strcmp(reason, "shutdown")) return DS4_KVSTORE_REASON_SHUTDOWN;
+    if (!strcmp(reason, "checkpoint")) return DS4_KVSTORE_REASON_CHECKPOINT;
     if (!strcmp(reason, "agent-system")) return DS4_KVSTORE_REASON_AGENT_SYSTEM;
     if (!strcmp(reason, "agent-session")) return DS4_KVSTORE_REASON_AGENT_SESSION;
     return DS4_KVSTORE_REASON_UNKNOWN;
@@ -471,7 +472,7 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
         h[2] != KV_CACHE_MAGIC2 || h[3] != KV_CACHE_VERSION) return false;
     if (h[20] != KV_CACHE_PAYLOAD_ABI) return false;
     e->quant_bits = h[4];
-    e->reason = h[5] <= DS4_KVSTORE_REASON_AGENT_SESSION ? h[5] :
+    e->reason = h[5] <= DS4_KVSTORE_REASON_CHECKPOINT ? h[5] :
                 DS4_KVSTORE_REASON_UNKNOWN;
     e->ext_flags = h[6];
     e->model_id = h[7];
@@ -1085,8 +1086,8 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     const uint8_t reason_code = ds4_kvstore_reason_code(reason);
 
     if (kv_cache_existing_compatible(kc, path, sha, text, text_len,
-                                     model_id,
-                                     quant_bits, ds4_session_ctx(session))) {
+                                     model_id, quant_bits, ds4_session_ctx(session)) &&
+        ds4_session_disk_rows_current(session)) {
         kv_cache_rewrite_trailer(kc, path, text, hooks);
         free(text);
         free(path);

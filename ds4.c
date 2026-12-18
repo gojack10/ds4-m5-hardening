@@ -67515,6 +67515,22 @@ void ds4_session_payload_file_free(ds4_session_payload_file *payload) {
     memset(payload, 0, sizeof(*payload));
 }
 
+bool ds4_session_disk_rows_current(ds4_session *s) {
+#ifdef DS4_HAS_DEEPSEEK41_GPU
+    if (s && s->ds41_rows_path) {
+        uint32_t ctx;
+        uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+        FILE *rows = ds41_rows_open(s->ds41_rows_path, &s->checkpoint, &ctx, buf, NULL, 0);
+        free(buf);
+        if (!rows) return false;
+        fclose(rows);
+    }
+#else
+    (void)s;
+#endif
+    return true;
+}
+
 int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
                               char *err, size_t errlen) {
     if (!out) {

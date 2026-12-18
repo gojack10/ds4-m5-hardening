@@ -52,17 +52,19 @@ static inline void ds4_terminal_init(ds4_terminal_control *c, bool supported) {
     close(dir);
 }
 
-static inline void ds4_terminal_poll(ds4_terminal_control *c, bool idle) {
-    if (!ds4_freeze_dir()) return;
+/* True only for a fresh successful close. Admission stays closed until the
+ * serial worker processes a later release. */
+static inline bool ds4_terminal_poll(ds4_terminal_control *c, bool idle) {
+    if (!ds4_freeze_dir()) return false;
     int dir = ds4_freeze_open_dir();
-    if (dir < 0) { c->closed = true; return; } /* unknown control ownership denies */
+    if (dir < 0) { c->closed = true; return false; } /* unknown control ownership denies */
     char text[256], *action;
     uint64_t pid, engine, serial, ticket;
     if (!ds4_freeze_read(dir, "terminal", text, sizeof(text)) ||
         !ds4_terminal_parse(text, &pid, &engine, &serial, &ticket, &action) ||
         pid != (uint64_t)getpid() || engine != c->incarnation || serial <= c->serial) {
         close(dir);
-        return;
+        return false;
     }
     c->serial = serial; /* every validly bound command is one-shot, even denial */
     ds4_terminal_receipt r = {0};
@@ -98,5 +100,6 @@ static inline void ds4_terminal_poll(ds4_terminal_control *c, bool idle) {
         (unsigned long long)r.keepalive_parked);
     if (n < 0 || fclose(f) || renameat(dir, "terminal-ack.tmp", dir, "terminal-ack")) abort();
     close(dir);
+    return ok && r.clean && !strcmp(action, "close");
 }
 #endif
