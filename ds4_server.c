@@ -10633,6 +10633,7 @@ struct server_slot {
      * differently masked prompt, so the text tiers and disk cache stay off. */
     bool session_ambiguous;
     char committed_chat[129]; /* Only a successfully delivered reply can be saved at idle. */
+    unsigned generations_since_checkpoint;
 
     job *assigned;
     job *running;
@@ -12427,10 +12428,12 @@ static bool kv_cache_store_current_protected(server *s, server_slot *slot,
     return saved;
 }
 
-/* A request from the proxy is for one chat, not for whichever prompt happens
- * to be resident when it arrives. Only the serial worker consumes it, at a
- * complete prompt before sampling or after a clean native close. A cancelled
- * or short request leaves it for the next eligible boundary of that chat. */
+enum { KV_CHECKPOINT_GENERATIONS = 8 };
+
+/* The proxy requests a fresh checkpoint on chat entry and each /kv-save.
+ * A successful save turns that request into permission for periodic saves
+ * of the same chat. Only the serial worker saves, after a complete prefill
+ * or a clean native close. Failed writes stay due. */
 static void kv_checkpoint_requested_chat(server *s, server_slot *slot, const char *chat) {
     if (!s->kv_opt_in || !s->terminal.supported || !chat[0] ||
         !ds4_session_checkpoint_valid(slot->session) ||
@@ -12438,13 +12441,22 @@ static void kv_checkpoint_requested_chat(server *s, server_slot *slot, const cha
     int dir = ds4_freeze_open_dir();
     if (dir < 0) return;
     char requested[129];
-    bool wanted = ds4_freeze_read(dir, "kv-checkpoint", requested, sizeof(requested)) &&
-                  !strcmp(requested, chat) && unlinkat(dir, "kv-checkpoint", 0) == 0;
-    close(dir);
-    if (wanted && !kv_cache_store_current_protected(s, slot, "checkpoint", NULL)) {
-        server_log(DS4_LOG_WARNING, "ds4-server: requested KV checkpoint not saved at %d tokens",
-                   ds4_session_pos(slot->session));
+    bool fresh = ds4_freeze_read(dir, "kv-checkpoint", requested, sizeof(requested)) &&
+                 !strcmp(requested, chat);
+    bool periodic = !fresh && slot->generations_since_checkpoint >= KV_CHECKPOINT_GENERATIONS &&
+                    ds4_freeze_read(dir, "kv-periodic", requested, sizeof(requested)) &&
+                    !strcmp(requested, chat);
+    if (fresh || periodic) {
+        if (kv_cache_store_current_protected(s, slot, "checkpoint", NULL)) {
+            slot->generations_since_checkpoint = 0;
+            if (fresh && renameat(dir, "kv-checkpoint", dir, "kv-periodic") != 0)
+                server_log(DS4_LOG_WARNING, "ds4-server: could not arm periodic KV saves: %s", strerror(errno));
+        } else {
+            server_log(DS4_LOG_WARNING, "ds4-server: KV checkpoint not saved at %d tokens",
+                       ds4_session_pos(slot->session));
+        }
     }
+    close(dir);
 }
 
 #ifdef DS4_SERVER_TEST
@@ -16333,8 +16345,13 @@ decode_again:
         } else {
             thinking_live_clear(s, slot);
         }
-        if (strcmp(final_finish, "error") && !multimodal && !j->req.prompt_ambiguous)
+        if (strcmp(final_finish, "error") && !multimodal && !j->req.prompt_ambiguous) {
             snprintf(slot->committed_chat, sizeof(slot->committed_chat), "%s", j->req.chat_id);
+            /* One delivered generation, regardless of tool count or idle closes. */
+            if (s->kv_opt_in && slot->committed_chat[0] &&
+                slot->generations_since_checkpoint < KV_CHECKPOINT_GENERATIONS)
+                slot->generations_since_checkpoint++;
+        }
     }
     usage_record_request_complete(s, &j->req, prompt_tokens, completion,
                                   final_finish, prefill_duration,
