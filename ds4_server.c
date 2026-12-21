@@ -10518,6 +10518,7 @@ typedef struct {
 typedef struct {
     size_t count;
     size_t offsets[SERVER_MAX_IMAGES];
+    size_t lengths[SERVER_MAX_IMAGES];
 } visible_image_key;
 
 static char *visible_prompt_key(const request *req, const char *text,
@@ -10534,7 +10535,9 @@ static char *visible_prompt_key(const request *req, const char *text,
             free(key);
             return NULL;
         }
-        images->offsets[images->count++] = (size_t)(marker - text);
+        images->offsets[images->count] = (size_t)(marker - text);
+        images->lengths[images->count] = len;
+        images->count++;
         memset(key + (marker - text), '\036', len);
         cursor = marker + len;
     }
@@ -10549,6 +10552,123 @@ static bool visible_image_prefix_matches(const visible_image_key *incoming,
         if (incoming->offsets[i] != old->offsets[i]) return false;
     return incoming->count == old->count ||
            incoming->offsets[old->count] >= boundary;
+}
+
+/* Maps canonical disk-key byte offsets (where each image marker is replaced by
+ * its 84-byte DS4IMG content tag) back to raw offsets in req->prompt_text. */
+typedef struct {
+    size_t count;
+    size_t raw_offsets[SERVER_MAX_IMAGES];
+    size_t raw_lengths[SERVER_MAX_IMAGES];
+    size_t canon_offsets[SERVER_MAX_IMAGES];
+} disk_prompt_image_map;
+
+static char *req_disk_prompt_key(const request *req, const char *text,
+                                 disk_prompt_image_map *map) {
+    if (map) memset(map, 0, sizeof(*map));
+    if (!text) return NULL;
+    if (!req || req->image_count == 0) return xstrdup(text);
+    if (req->image_count > SERVER_MAX_IMAGES || !req->images || !req->image_markers)
+        return NULL;
+    buf out = {0};
+    const char *cursor = text;
+    for (size_t i = 0; i < req->image_count; i++) {
+        const char *marker = strstr(cursor, req->image_markers[i]);
+        const size_t mlen = strlen(req->image_markers[i]);
+        if (!marker || !mlen || req->images[i].embedding.token_count == 0) {
+            free(out.ptr);
+            if (map) memset(map, 0, sizeof(*map));
+            return NULL;
+        }
+        buf_append(&out, cursor, (size_t)(marker - cursor));
+        if (map) {
+            map->raw_offsets[map->count] = (size_t)(marker - text);
+            map->raw_lengths[map->count] = mlen;
+            map->canon_offsets[map->count] = out.len;
+            map->count++;
+        }
+        char tag[DS4_KVSTORE_IMAGE_TAG_BYTES + 1];
+        ds4_kvstore_format_image_tag(req->images[i].embedding.fingerprint,
+                                     req->images[i].embedding.token_count, tag);
+        buf_append(&out, tag, DS4_KVSTORE_IMAGE_TAG_BYTES);
+        cursor = marker + mlen;
+    }
+    buf_puts(&out, cursor);
+    return buf_take(&out);
+}
+
+static bool disk_prompt_map_raw_offset(const disk_prompt_image_map *map,
+                                       size_t canon_bytes,
+                                       size_t loaded_image_count,
+                                       size_t *raw_offset_out) {
+    if (!map || !raw_offset_out || loaded_image_count > map->count) return false;
+    for (size_t i = 0; i < loaded_image_count; i++) {
+        if (map->canon_offsets[i] + DS4_KVSTORE_IMAGE_TAG_BYTES > canon_bytes)
+            return false;
+    }
+    if (loaded_image_count < map->count &&
+        map->canon_offsets[loaded_image_count] < canon_bytes) {
+        return false;
+    }
+    size_t raw = canon_bytes;
+    for (size_t i = 0; i < loaded_image_count; i++) {
+        if (raw < DS4_KVSTORE_IMAGE_TAG_BYTES) return false;
+        raw = raw - DS4_KVSTORE_IMAGE_TAG_BYTES + map->raw_lengths[i];
+    }
+    *raw_offset_out = raw;
+    return true;
+}
+
+static char *visible_key_to_disk_text(const char *visible_text,
+                                      size_t visible_len,
+                                      const visible_image_key *vimages,
+                                      const ds4_vision_identity *session_images,
+                                      size_t session_image_count) {
+    if (!visible_text || !vimages) return NULL;
+    if (vimages->count != session_image_count) return NULL;
+    if (session_image_count == 0) return xstrndup(visible_text, visible_len);
+    if (!session_images) return NULL;
+    buf out = {0};
+    size_t pos = 0;
+    for (size_t i = 0; i < session_image_count; i++) {
+        const size_t off = vimages->offsets[i];
+        const size_t len = vimages->lengths[i];
+        if (off < pos || len == 0 || off + len > visible_len) {
+            free(out.ptr);
+            return NULL;
+        }
+        buf_append(&out, visible_text + pos, off - pos);
+        char tag[DS4_KVSTORE_IMAGE_TAG_BYTES + 1];
+        ds4_kvstore_format_image_tag(session_images[i].fingerprint,
+                                     session_images[i].token_count, tag);
+        buf_append(&out, tag, DS4_KVSTORE_IMAGE_TAG_BYTES);
+        pos = off + len;
+    }
+    buf_append(&out, visible_text + pos, visible_len - pos);
+    return buf_take(&out);
+}
+
+static char *render_tokens_text_for_request(ds4_engine *engine,
+                                            const ds4_tokens *tokens,
+                                            const request *req,
+                                            size_t *out_len) {
+    if (!req || req->image_count == 0 || !req->images)
+        return ds4_kvstore_render_tokens_text(engine, tokens, out_len);
+    if (req->image_count > SERVER_MAX_IMAGES || !tokens) return NULL;
+    ds4_vision_identity ids[SERVER_MAX_IMAGES];
+    const uint64_t wrapper = (uint64_t)ds4_engine_vision_wrapper_tokens(engine);
+    size_t n = 0;
+    for (size_t i = 0; i < req->image_count; i++) {
+        const uint64_t end = (uint64_t)req->images[i].token_start +
+                             (uint64_t)req->images[i].embedding.token_count + wrapper;
+        if (end > (uint64_t)tokens->len) break;
+        ids[n].token_start = req->images[i].token_start;
+        ids[n].token_count = req->images[i].embedding.token_count;
+        memcpy(ids[n].fingerprint, req->images[i].embedding.fingerprint,
+               sizeof(ids[n].fingerprint));
+        n++;
+    }
+    return ds4_kvstore_render_tokens_text_with_vision(engine, tokens, ids, n, out_len);
 }
 
 typedef struct {
@@ -12340,13 +12460,15 @@ static ds4_kvstore_trailer_hooks kv_cache_tool_map_hooks(server *s,
     };
 }
 
-static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
-                                            const ds4_tokens *tokens,
-                                            int store_len, const char *reason,
-                                            const char *cache_text_override,
-                                            uint8_t cache_text_ext,
-                                            const char *cache_text_key,
-                                            const char *protected_sha) {
+static bool kv_cache_store_live_prefix_text_with_vision(
+        server *s, server_slot *slot,
+        const ds4_tokens *tokens,
+        int store_len, const char *reason,
+        const char *cache_text_override,
+        const visible_image_key *cache_text_images,
+        uint8_t cache_text_ext,
+        const char *cache_text_key,
+        const char *protected_sha) {
     if (!s || !slot) return false;
     if (s->kv_opt_in && strcmp(reason, "shutdown") && strcmp(reason, "checkpoint")) return false;
     /* An ambiguous session cannot be keyed by its rendered bytes: the same
@@ -12354,28 +12476,58 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
     if (slot->session_ambiguous) return false;
     char err[160] = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
+    char *disk_override = NULL;
     pthread_mutex_lock(&s->inference_mu);
-    /* The payload contains image-conditioned KV rows, but the disk key and
-     * trailer do not contain image fingerprints. Never let generic image
-     * placeholder tokens become a cache hit for a different image.
-     * sync_image_count covers progress-callback writes during prefill;
-     * checkpoint_image_count covers completed sessions. */
-    if (ds4_session_has_vision_state(slot->session)) {
+    /* Never write partial mid-prefill multimodal state before the sync commits
+     * its final checkpoint_images list. Completed multimodal checkpoints carry
+     * canonical image tags and a verified VIMG trailer. */
+    if (ds4_session_syncing_vision(slot->session)) {
         pthread_mutex_unlock(&s->inference_mu);
         return false;
+    }
+    if (cache_text_override && cache_text_override[0]) {
+        size_t vision_count = 0;
+        const ds4_vision_identity *vision_images =
+            ds4_session_vision_identities(slot->session, &vision_count);
+        if (vision_count > 0 || (cache_text_images && cache_text_images->count > 0)) {
+            if (!cache_text_images) {
+                pthread_mutex_unlock(&s->inference_mu);
+                return false;
+            }
+            disk_override = visible_key_to_disk_text(
+                cache_text_override, strlen(cache_text_override),
+                cache_text_images, vision_images, vision_count);
+            if (!disk_override) {
+                pthread_mutex_unlock(&s->inference_mu);
+                return false;
+            }
+        }
     }
     pthread_mutex_lock(&s->kv_mu);
     bool ok = ds4_kvstore_store_live_prefix_text(&s->kv, s->engine,
                                                   slot->session,
                                                   tokens, store_len, reason,
-                                                  cache_text_override,
+                                                  disk_override ? disk_override : cache_text_override,
                                                   cache_text_ext,
                                                   cache_text_key,
                                                   protected_sha,
                                                   &hooks, err, sizeof(err));
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
+    free(disk_override);
     return ok;
+}
+
+static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
+                                            const ds4_tokens *tokens,
+                                            int store_len, const char *reason,
+                                            const char *cache_text_override,
+                                            uint8_t cache_text_ext,
+                                            const char *cache_text_key,
+                                            const char *protected_sha) {
+    return kv_cache_store_live_prefix_text_with_vision(
+        s, slot, tokens, store_len, reason,
+        cache_text_override, NULL, cache_text_ext, cache_text_key, protected_sha);
 }
 
 static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
@@ -12393,6 +12545,8 @@ static bool kv_cache_store_current_protected(server *s, server_slot *slot,
     if (!tokens) return false;
 
     char *visible_text = NULL;
+    visible_image_key visible_images = {0};
+    bool has_visible_images = false;
     uint8_t visible_ext = 0;
     const char *visible_key = NULL;
     pthread_mutex_lock(&s->tool_mu);
@@ -12402,6 +12556,8 @@ static bool kv_cache_store_current_protected(server *s, server_slot *slot,
         slot->responses_live.visible_text[0])
     {
         visible_text = xstrdup(slot->responses_live.visible_text);
+        visible_images = slot->responses_live.images;
+        has_visible_images = true;
         visible_ext = KV_EXT_RESPONSES_VISIBLE;
         visible_key = "responses-visible";
     } else if (slot->thinking_live.valid &&
@@ -12411,6 +12567,8 @@ static bool kv_cache_store_current_protected(server *s, server_slot *slot,
                slot->thinking_live.visible_text[0])
     {
         visible_text = xstrdup(slot->thinking_live.visible_text);
+        visible_images = slot->thinking_live.images;
+        has_visible_images = true;
         visible_ext = KV_EXT_THINKING_VISIBLE;
         visible_key = "thinking-visible";
     }
@@ -12421,9 +12579,10 @@ static bool kv_cache_store_current_protected(server *s, server_slot *slot,
      * key that payload by the visible protocol transcript, not by rendering the
      * hidden sampled tokens.  On load, DS4 restores the hidden KV payload and
      * tokenizes only the visible suffix that follows this key. */
-    bool saved = kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
-                                                  visible_text, visible_ext, visible_key,
-                                                  protected_sha);
+    bool saved = kv_cache_store_live_prefix_text_with_vision(
+        s, slot, tokens, tokens->len, reason,
+        visible_text, has_visible_images ? &visible_images : NULL,
+        visible_ext, visible_key, protected_sha);
     free(visible_text);
     return saved;
 }
@@ -12558,6 +12717,7 @@ static bool kv_cache_disk_improves_reuse(int memory_tokens, int disk_tokens) {
 
 static bool kv_cache_best_text_prefix_sha(server *s, server_slot *slot,
                                           const char *prompt_text,
+                                          bool allow_vision,
                                           char sha_out[41], int *tokens_out) {
     if (sha_out) sha_out[0] = '\0';
     if (tokens_out) *tokens_out = 0;
@@ -12566,66 +12726,17 @@ static bool kv_cache_best_text_prefix_sha(server *s, server_slot *slot,
     if (quant_bits != 2 && quant_bits != 4) return false;
 
     pthread_mutex_lock(&s->kv_mu);
-    int idx = ds4_kvstore_find_text_prefix(&s->kv, prompt_text,
-                                           ds4_engine_model_id(s->engine),
-                                           quant_bits,
-                                           ds4_session_ctx(slot->session));
+    int idx = ds4_kvstore_find_text_prefix_for_vision(&s->kv, prompt_text,
+                                                      ds4_engine_model_id(s->engine),
+                                                      quant_bits,
+                                                      ds4_session_ctx(slot->session),
+                                                      allow_vision);
     if (idx >= 0) {
         if (sha_out) snprintf(sha_out, 41, "%.40s", s->kv.entry[idx].sha);
         if (tokens_out) *tokens_out = (int)s->kv.entry[idx].tokens;
     }
     pthread_mutex_unlock(&s->kv_mu);
     return idx >= 0;
-}
-
-static int kv_cache_try_load_text(server *s, server_slot *slot,
-                                  const char *prompt_text,
-                                  ds4_tokens *effective_prompt,
-                                  char **loaded_path_out,
-                                  uint8_t *loaded_ext_flags_out,
-                                  bool responses_protocol) {
-    if (!s || !slot) return 0;
-    if (loaded_path_out) *loaded_path_out = NULL;
-    if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
-    ds4_kvstore_load_result lr = {0};
-    ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
-    pthread_mutex_lock(&s->inference_mu);
-    /* Disk payloads intentionally carry no image identity. If this slot held
-     * vision state, discard it before restoring a text-only checkpoint so the
-     * next sync does not reject the fresh payload as a stale image match. */
-    if (ds4_session_has_vision_state(slot->session)) {
-        ds4_session_invalidate(slot->session);
-    }
-    pthread_mutex_lock(&s->kv_mu);
-    int loaded = ds4_kvstore_try_load_text(&s->kv, s->engine, slot->session,
-                                           prompt_text, effective_prompt, &lr,
-                                           &hooks, responses_protocol);
-    pthread_mutex_unlock(&s->kv_mu);
-    pthread_mutex_unlock(&s->inference_mu);
-    if (loaded > 0) {
-        slot->continued_last_store_tokens = loaded;
-        if (loaded_path_out && lr.path) *loaded_path_out = xstrdup(lr.path);
-        if (loaded_ext_flags_out) *loaded_ext_flags_out = lr.ext_flags;
-    }
-    ds4_kvstore_load_result_free(&lr);
-    return loaded;
-}
-
-static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
-                             ds4_tokens *effective_prompt,
-                             char **loaded_path_out,
-                             uint8_t *loaded_ext_flags_out) {
-    if (s && slot && req) {
-        const bool ambiguous = ds4_text_has_untrusted_special(s->engine,
-            req->prompt_text, req->prompt_trusted);
-        if (ambiguous) slot->session_ambiguous = true;
-        if (ambiguous) return 0;
-    }
-    return kv_cache_try_load_text(s, slot, req ? req->prompt_text : NULL,
-                                  effective_prompt,
-                                  loaded_path_out,
-                                  loaded_ext_flags_out,
-                                  req && req->api == API_RESPONSES);
 }
 
 /* A text-only suffix tokenizer would turn image markers into literal text.
@@ -12652,7 +12763,7 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
     ds4_tokens prompt = {0};
     ds4_tokens_copy(&prompt, live);
     const char *cursor = suffix;
-    const int wrapper = ds4_engine_is_glm_dsa(s->engine) ? 1 : 0;
+    const int wrapper = ds4_engine_vision_wrapper_tokens(s->engine);
     for (size_t i = old_count; i < req->image_count; i++) {
         const char *marker = strstr(cursor, req->image_markers[i]);
         int64_t start = (int64_t)req->images[i].token_start - wrapper;
@@ -12686,6 +12797,115 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
     ds4_tokens_free(out);
     *out = prompt;
     return true;
+}
+
+static int kv_cache_try_load_text_with_vision(server *s, server_slot *slot,
+                                              const char *prompt_text,
+                                              const ds4_vision_span *images,
+                                              size_t image_count,
+                                              ds4_tokens *effective_prompt,
+                                              uint32_t *loaded_text_bytes_out,
+                                              uint32_t *loaded_image_count_out,
+                                              char **loaded_path_out,
+                                              uint8_t *loaded_ext_flags_out,
+                                              bool responses_protocol) {
+    if (!s || !slot) return 0;
+    if (loaded_text_bytes_out) *loaded_text_bytes_out = 0;
+    if (loaded_image_count_out) *loaded_image_count_out = 0;
+    if (loaded_path_out) *loaded_path_out = NULL;
+    if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
+    ds4_kvstore_load_result lr = {0};
+    ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
+    pthread_mutex_lock(&s->inference_mu);
+    /* Discard stale live vision state before attempting a disk restore so a
+     * failed or text-only restore cannot inherit an earlier image list. */
+    if (ds4_session_has_vision_state(slot->session)) {
+        ds4_session_invalidate(slot->session);
+    }
+    pthread_mutex_lock(&s->kv_mu);
+    int loaded = ds4_kvstore_try_load_text_with_vision(
+        &s->kv, s->engine, slot->session,
+        prompt_text, images, image_count,
+        effective_prompt, &lr, &hooks, responses_protocol);
+    pthread_mutex_unlock(&s->kv_mu);
+    pthread_mutex_unlock(&s->inference_mu);
+    if (loaded > 0) {
+        slot->continued_last_store_tokens = loaded;
+        if (loaded_text_bytes_out) *loaded_text_bytes_out = lr.text_bytes;
+        if (loaded_image_count_out) *loaded_image_count_out = lr.image_count;
+        if (loaded_path_out && lr.path) *loaded_path_out = xstrdup(lr.path);
+        if (loaded_ext_flags_out) *loaded_ext_flags_out = lr.ext_flags;
+    }
+    ds4_kvstore_load_result_free(&lr);
+    return loaded;
+}
+
+static int kv_cache_try_load_text(server *s, server_slot *slot,
+                                  const char *prompt_text,
+                                  ds4_tokens *effective_prompt,
+                                  char **loaded_path_out,
+                                  uint8_t *loaded_ext_flags_out,
+                                  bool responses_protocol) {
+    return kv_cache_try_load_text_with_vision(
+        s, slot, prompt_text, NULL, 0, effective_prompt,
+        NULL, NULL, loaded_path_out, loaded_ext_flags_out, responses_protocol);
+}
+
+static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
+                             ds4_tokens *effective_prompt,
+                             char **loaded_path_out,
+                             uint8_t *loaded_ext_flags_out) {
+    if (s && slot && req) {
+        const bool ambiguous = ds4_text_has_untrusted_special(s->engine,
+            req->prompt_text, req->prompt_trusted);
+        if (ambiguous) slot->session_ambiguous = true;
+        if (ambiguous) return 0;
+    }
+    if (!req || req->image_count == 0) {
+        return kv_cache_try_load_text(s, slot, req ? req->prompt_text : NULL,
+                                      effective_prompt,
+                                      loaded_path_out,
+                                      loaded_ext_flags_out,
+                                      req && req->api == API_RESPONSES);
+    }
+
+    disk_prompt_image_map map;
+    char *disk_key = req_disk_prompt_key(req, req->prompt_text, &map);
+    if (!disk_key) return 0;
+    uint32_t loaded_text_bytes = 0;
+    uint32_t loaded_image_count = 0;
+    int loaded = kv_cache_try_load_text_with_vision(
+        s, slot, disk_key, req->images, req->image_count,
+        NULL, &loaded_text_bytes, &loaded_image_count,
+        loaded_path_out, loaded_ext_flags_out,
+        req->api == API_RESPONSES);
+    free(disk_key);
+    if (loaded <= 0) return 0;
+
+    size_t raw_suffix_off = 0;
+    const size_t raw_len = req->prompt_text ? strlen(req->prompt_text) : 0;
+    bool suffix_ok = disk_prompt_map_raw_offset(&map, loaded_text_bytes,
+                                                loaded_image_count,
+                                                &raw_suffix_off) &&
+                     raw_suffix_off <= raw_len &&
+                     build_live_prompt_suffix(
+                         s, slot, req,
+                         req->prompt_text + raw_suffix_off,
+                         req->prompt_trusted ? req->prompt_trusted + raw_suffix_off : NULL,
+                         effective_prompt);
+    if (!suffix_ok) {
+        pthread_mutex_lock(&s->inference_mu);
+        ds4_session_invalidate(slot->session);
+        pthread_mutex_unlock(&s->inference_mu);
+        slot->continued_last_store_tokens = 0;
+        if (loaded_path_out) {
+            free(*loaded_path_out);
+            *loaded_path_out = NULL;
+        }
+        if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
+        return 0;
+    }
+    return loaded;
 }
 
 
@@ -14118,16 +14338,22 @@ static bool server_abort_load_clean_prefix(void *ud) {
     /* The request remains broadly cancelled, but recovery I/O itself must not
      * inherit that callback or the clean load would self-cancel. */
     ds4_session_set_cancel(r->slot->session, NULL, NULL);
-    r->loaded_tokens = kv_cache_try_load_text(
-        r->s, r->slot, r->prompt_text, NULL,
-        &r->loaded_path, NULL, r->req->api == API_RESPONSES);
+    r->loaded_tokens = kv_cache_try_load_text_with_vision(
+        r->s, r->slot, r->prompt_text,
+        r->req->images, r->req->image_count, NULL,
+        NULL, NULL, &r->loaded_path, NULL, r->req->api == API_RESPONSES);
     /* Visible-key snapshots may omit hidden reasoning. Retain that fallback,
      * but prefer the actual prompt whose KV was checkpointed before decode. */
-    if (r->loaded_tokens == 0 && r->req->prompt_text &&
-        strcmp(r->prompt_text, r->req->prompt_text))
-        r->loaded_tokens = kv_cache_try_load_text(
-            r->s, r->slot, r->req->prompt_text, NULL,
-            &r->loaded_path, NULL, r->req->api == API_RESPONSES);
+    if (r->loaded_tokens == 0 && r->req->prompt_text) {
+        char *req_disk_key = req_disk_prompt_key(r->req, r->req->prompt_text, NULL);
+        if (req_disk_key && strcmp(r->prompt_text, req_disk_key)) {
+            r->loaded_tokens = kv_cache_try_load_text_with_vision(
+                r->s, r->slot, req_disk_key,
+                r->req->images, r->req->image_count, NULL,
+                NULL, NULL, &r->loaded_path, NULL, r->req->api == API_RESPONSES);
+        }
+        free(req_disk_key);
+    }
     ds4_session_set_cancel(r->slot->session, job_cancelled, r->j);
     return r->loaded_tokens > 0;
 }
@@ -14163,7 +14389,7 @@ static bool restore_clean_prompt_frontier(server *s, server_slot *slot,
         .ctx = ctx,
         .reason = reason,
         .trace_id = trace_id,
-        .prompt_text = render_tokens_text(s->engine, prompt, NULL),
+        .prompt_text = render_tokens_text_for_request(s->engine, prompt, &j->req, NULL),
     };
     server_log(DS4_LOG_WARNING,
                "ds4-server: request aborted; restoring clean abort checkpoint ctx=%s prompt=%d reason=\"%s\"",
@@ -15110,15 +15336,19 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    j->req.image_count, cached, prompt_for_sync->len);
     }
     if (cached == 0) slot->continued_last_store_tokens = 0;
-    if (!multimodal && s->kv.enabled && cached == 0 &&
+    if (s->kv.enabled && cached == 0 &&
         old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the live Metal session. Persist the
          * displaced checkpoint first, but never let that store evict the clean
          * incoming prefix we are about to load. */
         char incoming_sha[41] = {0};
         int incoming_tokens = 0;
-        kv_cache_best_text_prefix_sha(s, slot, j->req.prompt_text,
-                                      incoming_sha, &incoming_tokens);
+        char *incoming_key = req_disk_prompt_key(&j->req, j->req.prompt_text, NULL);
+        if (incoming_key) {
+            kv_cache_best_text_prefix_sha(s, slot, incoming_key, multimodal,
+                                          incoming_sha, &incoming_tokens);
+            free(incoming_key);
+        }
         if (incoming_sha[0]) {
             server_log(DS4_LOG_KVCACHE,
                        "ds4-server: protecting incoming prefix tokens=%d sha=%.12s before displaced-live store",
@@ -15127,7 +15357,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         kv_cache_store_current_protected(s, slot, "evict",
                                          incoming_sha[0] ? incoming_sha : NULL);
     }
-    if (!multimodal && cached == 0) {
+    if (cached == 0) {
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
                                         &disk_cache_path,
                                         &disk_cache_ext_flags);
@@ -15135,6 +15365,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             cached = disk_cached;
             cache_source = "disk-text";
             prompt_for_sync = &effective_prompt;
+            if (multimodal) {
+                server_log(DS4_LOG_KVCACHE,
+                           "ds4-server: multimodal disk kv hit images=%zu cached=%d prompt=%d identity=fingerprint-match",
+                           j->req.image_count, cached, prompt_for_sync->len);
+            }
         }
     }
     const bool responses_reasoning_state_preserved =
@@ -15334,7 +15569,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
     if (!multimodal) kv_cache_maybe_store_continued(s, slot, true);
-    if (!multimodal && !j->req.prompt_ambiguous)
+    if (!j->req.prompt_ambiguous)
         kv_checkpoint_requested_chat(s, slot, j->req.chat_id);
     const double prefill_duration = now_sec() - t0;
     server_log(DS4_LOG_PREFILL,
@@ -16345,7 +16580,7 @@ decode_again:
         } else {
             thinking_live_clear(s, slot);
         }
-        if (strcmp(final_finish, "error") && !multimodal && !j->req.prompt_ambiguous) {
+        if (strcmp(final_finish, "error") && !j->req.prompt_ambiguous) {
             snprintf(slot->committed_chat, sizeof(slot->committed_chat), "%s", j->req.chat_id);
             /* One delivered generation, regardless of tool count or idle closes. */
             if (s->kv_opt_in && slot->committed_chat[0] &&
@@ -25518,6 +25753,106 @@ static void test_visible_image_key(void) {
     free(visible);
 }
 
+static void test_multimodal_disk_kv_key_and_mapping(void) {
+    char markers1[2][SERVER_IMAGE_MARKER_BYTES] = {"\036DS4_IMAGE_111111111111111111111111\x1f",
+                                                   "\036DS4_IMAGE_222222222222222222222222\x1f"};
+    char markers2[2][SERVER_IMAGE_MARKER_BYTES] = {"\036DS4_IMAGE_aaaaaaaaaaaaaaaaaaaaaaaa\x1f",
+                                                   "\036DS4_IMAGE_bbbbbbbbbbbbbbbbbbbbbbbb\x1f"};
+    ds4_vision_span spans1[2] = {0};
+    ds4_vision_span spans2[2] = {0};
+    spans1[0].token_start = 10;
+    spans1[0].embedding.token_count = 64;
+    memset(spans1[0].embedding.fingerprint, 0x11, 32);
+    spans1[1].token_start = 100;
+    spans1[1].embedding.token_count = 128;
+    memset(spans1[1].embedding.fingerprint, 0x22, 32);
+    memcpy(spans2, spans1, sizeof(spans2));
+
+    char raw1[256], raw2[256];
+    snprintf(raw1, sizeof(raw1), "head:%s:mid:%s:tail", markers1[0], markers1[1]);
+    snprintf(raw2, sizeof(raw2), "head:%s:mid:%s:tail", markers2[0], markers2[1]);
+
+    request r1 = {.image_count = 2, .images = spans1, .image_markers = markers1};
+    request r2 = {.image_count = 2, .images = spans2, .image_markers = markers2};
+    disk_prompt_image_map map1, map2;
+    char *k1 = req_disk_prompt_key(&r1, raw1, &map1);
+    char *k2 = req_disk_prompt_key(&r2, raw2, &map2);
+    TEST_ASSERT(k1 && k2 && !strcmp(k1, k2));
+    TEST_ASSERT(map1.count == 2);
+    TEST_ASSERT(map1.raw_offsets[0] == 5 && map1.canon_offsets[0] == 5);
+    TEST_ASSERT(map1.canon_offsets[1] == 5 + DS4_KVSTORE_IMAGE_TAG_BYTES + 5);
+
+    /* visible_key_to_disk_text must match req_disk_prompt_key byte-for-byte. */
+    visible_image_key vimg;
+    char *vkey = visible_prompt_key(&r1, raw1, &vimg);
+    ds4_vision_identity ids[2] = {
+        {.token_start = 10, .token_count = 64},
+        {.token_start = 100, .token_count = 128},
+    };
+    memcpy(ids[0].fingerprint, spans1[0].embedding.fingerprint, 32);
+    memcpy(ids[1].fingerprint, spans1[1].embedding.fingerprint, 32);
+    char *vk_disk = visible_key_to_disk_text(vkey, strlen(vkey), &vimg, ids, 2);
+    TEST_ASSERT(vk_disk && !strcmp(vk_disk, k1));
+    free(vk_disk);
+    free(vkey);
+
+    /* Changing an image fingerprint must produce a distinct canonical key. */
+    spans2[1].embedding.fingerprint[0] ^= 0xff;
+    char *k_diff = req_disk_prompt_key(&r2, raw2, NULL);
+    TEST_ASSERT(k_diff && strcmp(k_diff, k1) != 0);
+    free(k_diff);
+
+    /* Mapping canonical byte boundaries back to raw prompt_text offsets. */
+    size_t raw_off = 0;
+    /* Text-only prefix before image 0 ("head:"). */
+    TEST_ASSERT(disk_prompt_map_raw_offset(&map1, 5, 0, &raw_off) && raw_off == 5);
+    /* Prefix covering image 0 + ":mid:" before image 1. */
+    const size_t after_img0 = 5 + DS4_KVSTORE_IMAGE_TAG_BYTES + 5;
+    TEST_ASSERT(disk_prompt_map_raw_offset(&map1, after_img0, 1, &raw_off));
+    TEST_ASSERT(!strcmp(raw1 + raw_off, raw1 + map1.raw_offsets[1]));
+    /* Full prefix covering both images + ":tail". */
+    TEST_ASSERT(disk_prompt_map_raw_offset(&map1, strlen(k1), 2, &raw_off));
+    TEST_ASSERT(raw_off == strlen(raw1));
+    /* Reject slicing inside an image tag or claiming 0 images past image 0. */
+    TEST_ASSERT(!disk_prompt_map_raw_offset(&map1, 5 + 10, 0, &raw_off));
+    TEST_ASSERT(!disk_prompt_map_raw_offset(&map1, 5 + 10, 1, &raw_off));
+    TEST_ASSERT(!disk_prompt_map_raw_offset(&map1, after_img0, 0, &raw_off));
+    TEST_ASSERT(!disk_prompt_map_raw_offset(&map1, after_img0, 2, &raw_off));
+
+    /* A text-only lookup must skip entries marked DS4_KVSTORE_EXT_VISION_STATE,
+     * even if literal text contains the canonical tag. */
+    char dir[] = "/tmp/ds4-mm-kv-test.XXXXXX";
+    TEST_ASSERT(mkdtemp(dir) != NULL);
+    char sha[41];
+    ds4_kvstore_sha1_bytes_hex(k1, strlen(k1), sha);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s.kv", dir, sha);
+    FILE *fp = fopen(path, "wb");
+    TEST_ASSERT(fp != NULL);
+    uint8_t h[DS4_KVSTORE_FIXED_HEADER];
+    ds4_kvstore_fill_header(h, 0, 2, DS4_KVSTORE_REASON_CHECKPOINT,
+                            DS4_KVSTORE_EXT_VISION_STATE,
+                            512, 0, 4096, 1, 1, 0);
+    uint8_t tb[4];
+    ds4_kvstore_le_put32(tb, (uint32_t)strlen(k1));
+    TEST_ASSERT(fwrite(h, 1, sizeof(h), fp) == sizeof(h));
+    TEST_ASSERT(fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb));
+    TEST_ASSERT(fwrite(k1, 1, strlen(k1), fp) == strlen(k1));
+    fclose(fp);
+
+    kv_disk_cache kc = {0};
+    TEST_ASSERT(ds4_kvstore_open(&kc, dir, 16, false, ds4_kvstore_default_options(),
+                                 "test", NULL, NULL));
+    TEST_ASSERT(ds4_kvstore_find_text_prefix_for_vision(&kc, k1, 0, 2, 4096, false) < 0);
+    TEST_ASSERT(ds4_kvstore_find_text_prefix_for_vision(&kc, k1, 0, 2, 4096, true) >= 0);
+    ds4_kvstore_close(&kc);
+    unlink(path);
+    rmdir(dir);
+
+    free(k1);
+    free(k2);
+}
+
 static void test_anthropic_tool_image_output(void) {
     buf json = {0};
     buf_puts(&json, "[{\"content\":[{\"type\":\"tool_result\","
@@ -26008,6 +26343,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_open_removes_only_abandoned_temps();
     test_kv_cache_eviction_ignores_hits();
     test_kv_cache_eviction_keeps_recent_continued_frontier();
+    test_multimodal_disk_kv_key_and_mapping();
 }
 
 #ifndef DS4_SERVER_TEST_NO_MAIN

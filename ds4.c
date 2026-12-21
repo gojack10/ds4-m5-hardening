@@ -64830,12 +64830,6 @@ typedef struct ds4_dspark_spec_stats {
 
 #endif
 
-typedef struct {
-    uint32_t token_start;
-    uint32_t token_count;
-    uint8_t fingerprint[32];
-} ds4_vision_identity;
-
 struct ds4_session {
     ds4_engine *engine;
     const char *freeze_request_id; /* borrowed only for the owning request */
@@ -67132,13 +67126,17 @@ static uint64_t ds41_payload_body_bytes(ds41_gpu_graph *g, uint32_t pos, bool ro
  * The file holds one history. A payload that uses it carries the rest of the
  * state and loads only while the file still holds that payload's tokens. */
 #define DS41_ROWS_MAGIC UINT32_C(0x52313444) /* "D41R" */
-#define DS41_ROWS_VERSION UINT32_C(1)
+#define DS41_ROWS_VERSION UINT32_C(2)
 #define DS41_ROWS_HEADER_BYTES 64u
+#define DS41_ROWS_MAX_IMAGES 256u
+#define DS41_ROWS_IMAGE_BYTES 40u
+#define DS41_ROWS_IMAGES_BYTES (DS41_ROWS_MAX_IMAGES * DS41_ROWS_IMAGE_BYTES)
+#define DS41_ROWS_TOKENS_OFFSET (DS41_ROWS_HEADER_BYTES + DS41_ROWS_IMAGES_BYTES)
 #define DS41_PAYLOAD_INLINE UINT32_C(0x413431)    /* owner caches in the payload */
 #define DS41_PAYLOAD_ROWS_FILE UINT32_C(0x523431) /* owner caches in the row file */
 
 static uint64_t ds41_rows_offset(uint32_t ctx, uint32_t owner, bool index) {
-    uint64_t off = DS41_ROWS_HEADER_BYTES + (uint64_t)ctx * sizeof(uint32_t);
+    uint64_t off = DS41_ROWS_TOKENS_OFFSET + (uint64_t)ctx * sizeof(uint32_t);
     for (uint32_t i = 0; i < 4; i++) {
         const uint64_t cap = ctx / (i < 3 ? 2u : 1u) + 1u;
         if (i == owner && !index) break;
@@ -67157,8 +67155,10 @@ static bool ds41_rows_flush(FILE *fp) {
     return fsync(fileno(fp)) == 0;
 }
 
-/* `valid` counts the leading tokens whose rows are on disk. */
-static bool ds41_rows_read_header(FILE *fp, uint32_t *ctx, uint32_t *valid) {
+/* `valid` counts the leading tokens whose rows are on disk; `image_count`
+ * counts the leading vision identities recorded right after the header. */
+static bool ds41_rows_read_header(FILE *fp, uint32_t *ctx, uint32_t *valid,
+                                  uint32_t *image_count) {
     uint8_t h[DS41_ROWS_HEADER_BYTES];
     if (fseeko(fp, 0, SEEK_SET) != 0 || fread(h, 1, sizeof(h), fp) != sizeof(h) ||
         payload_get_u32(h) != DS41_ROWS_MAGIC ||
@@ -67166,18 +67166,79 @@ static bool ds41_rows_read_header(FILE *fp, uint32_t *ctx, uint32_t *valid) {
         payload_get_u32(h + 12) != DS4_N_VOCAB) return false;
     *ctx = payload_get_u32(h + 8);
     *valid = payload_get_u32(h + 16);
-    return *ctx != 0 && *ctx <= 1048576u && *valid <= *ctx;
+    *image_count = payload_get_u32(h + 20);
+    return *ctx != 0 && *ctx <= 1048576u && *valid <= *ctx &&
+           *image_count <= DS41_ROWS_MAX_IMAGES;
 }
 
-static bool ds41_rows_write_header(FILE *fp, uint32_t ctx, uint32_t valid) {
+static bool ds41_rows_write_header(FILE *fp, uint32_t ctx, uint32_t valid,
+                                   uint32_t image_count) {
     uint8_t h[DS41_ROWS_HEADER_BYTES] = {0};
     payload_put_u32(h, DS41_ROWS_MAGIC);
     payload_put_u32(h + 4, DS41_ROWS_VERSION);
     payload_put_u32(h + 8, ctx);
     payload_put_u32(h + 12, DS4_N_VOCAB);
     payload_put_u32(h + 16, valid);
+    payload_put_u32(h + 20, image_count);
     return fseeko(fp, 0, SEEK_SET) == 0 && fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
            ds41_rows_flush(fp);
+}
+
+static bool ds41_rows_read_images(FILE *fp, uint32_t image_count,
+                                  ds4_vision_identity *out) {
+    if (image_count == 0) return true;
+    if (image_count > DS41_ROWS_MAX_IMAGES ||
+        fseeko(fp, DS41_ROWS_HEADER_BYTES, SEEK_SET) != 0) return false;
+    for (uint32_t i = 0; i < image_count; i++) {
+        uint8_t rec[DS41_ROWS_IMAGE_BYTES];
+        if (fread(rec, 1, sizeof(rec), fp) != sizeof(rec)) return false;
+        out[i].token_start = payload_get_u32(rec);
+        out[i].token_count = payload_get_u32(rec + 4);
+        memcpy(out[i].fingerprint, rec + 8, sizeof(out[i].fingerprint));
+    }
+    return true;
+}
+
+static bool ds41_rows_write_images(FILE *fp, const ds4_vision_identity *images,
+                                   uint32_t image_count) {
+    if (image_count == 0) return true;
+    if (image_count > DS41_ROWS_MAX_IMAGES || !images ||
+        fseeko(fp, DS41_ROWS_HEADER_BYTES, SEEK_SET) != 0) return false;
+    for (uint32_t i = 0; i < image_count; i++) {
+        uint8_t rec[DS41_ROWS_IMAGE_BYTES];
+        payload_put_u32(rec, images[i].token_start);
+        payload_put_u32(rec + 4, images[i].token_count);
+        memcpy(rec + 8, images[i].fingerprint, sizeof(images[i].fingerprint));
+        if (fwrite(rec, 1, sizeof(rec), fp) != sizeof(rec)) return false;
+    }
+    return true;
+}
+
+/* Clamp a token common prefix at the earliest position where two ordered
+ * vision-identity lists diverge, so identical placeholder tokens for different
+ * images never reuse each other's owner cache rows. */
+static uint32_t ds41_rows_common_vision(uint32_t common,
+                                        const ds4_vision_identity *a, size_t an,
+                                        const ds4_vision_identity *b, size_t bn,
+                                        uint32_t *kept_images_out) {
+    size_t i = 0;
+    while (i < an && i < bn &&
+           a[i].token_start == b[i].token_start &&
+           a[i].token_count == b[i].token_count &&
+           memcmp(a[i].fingerprint, b[i].fingerprint, sizeof(a[i].fingerprint)) == 0) {
+        i++;
+    }
+    if (i < an && a[i].token_start < common) common = a[i].token_start;
+    if (i < bn && b[i].token_start < common) common = b[i].token_start;
+    if (kept_images_out) {
+        uint32_t kept = 0;
+        while (kept < i &&
+               (uint64_t)a[kept].token_start + a[kept].token_count <= (uint64_t)common) {
+            kept++;
+        }
+        *kept_images_out = kept;
+    }
+    return common;
 }
 
 /* How many of the file's first `limit` tokens lead `tokens`. A file too short
@@ -67185,7 +67246,7 @@ static bool ds41_rows_write_header(FILE *fp, uint32_t ctx, uint32_t valid) {
 static uint32_t ds41_rows_common(FILE *fp, const ds4_tokens *tokens, uint32_t limit,
                                  uint8_t *buf) {
     uint32_t n = 0;
-    if (fseeko(fp, DS41_ROWS_HEADER_BYTES, SEEK_SET) != 0) return 0;
+    if (fseeko(fp, DS41_ROWS_TOKENS_OFFSET, SEEK_SET) != 0) return 0;
     while (n < limit) {
         const uint32_t cap = DS4_SESSION_IO_CHUNK / 4u;
         const uint32_t count = limit - n < cap ? limit - n : cap;
@@ -67223,11 +67284,16 @@ static int ds41_rows_copy(FILE *fp, ds41_gpu_graph *g, uint32_t ctx, uint32_t fr
 }
 
 /* Bring the row file up to this frontier. Rows the file already holds for the
- * same leading tokens stay; the rest are written in place. The valid count
- * drops before a row it covers is overwritten and rises only once the new rows
- * are on disk, so a payload never finds rows that differ from its tokens. */
+ * same leading tokens and images stay; the rest are written in place. The valid
+ * count drops before a row it covers is overwritten and rises only once the new
+ * rows and image table are on disk, so a payload never finds mismatched rows. */
 static int ds41_rows_save(ds41_gpu_graph *g, const char *path, const ds4_tokens *tokens,
+                          const ds4_vision_identity *images, size_t image_count,
                           char *err, size_t errlen) {
+    if (image_count > DS41_ROWS_MAX_IMAGES) {
+        payload_set_err(err, errlen, "too many images for V4.1 row file");
+        return 1;
+    }
     const uint32_t pos = (uint32_t)tokens->len;
     FILE *fp = fopen(path, "r+b");
     if (!fp && errno == ENOENT) fp = fopen(path, "w+b");
@@ -67236,22 +67302,35 @@ static int ds41_rows_save(ds41_gpu_graph *g, const char *path, const ds4_tokens 
         return 1;
     }
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
-    uint32_t ctx = 0, valid = 0;
-    const bool usable = ds41_rows_read_header(fp, &ctx, &valid) && ctx == g->ctx;
-    if (!usable) valid = 0;
-    const uint32_t common = ds41_rows_common(fp, tokens, valid < pos ? valid : pos, buf);
+    ds4_vision_identity file_images[DS41_ROWS_MAX_IMAGES];
+    uint32_t ctx = 0, valid = 0, file_image_count = 0;
+    const bool usable = ds41_rows_read_header(fp, &ctx, &valid, &file_image_count) &&
+                        ctx == g->ctx &&
+                        ds41_rows_read_images(fp, file_image_count, file_images);
+    if (!usable) {
+        valid = 0;
+        file_image_count = 0;
+    }
+    uint32_t kept_images = 0;
+    const uint32_t token_common = ds41_rows_common(fp, tokens, valid < pos ? valid : pos, buf);
+    const uint32_t common = ds41_rows_common_vision(
+        token_common, file_images, file_image_count, images, image_count, &kept_images);
     const char *fail = NULL;
     int rc = 0;
     if (common < pos) {
-        if ((!usable || valid != common) && !ds41_rows_write_header(fp, g->ctx, common))
+        if ((!usable || valid != common || file_image_count != kept_images) &&
+            !ds41_rows_write_header(fp, g->ctx, common, kept_images))
             fail = "failed to write V4.1 row file header";
-        else if (fseeko(fp, (off_t)(DS41_ROWS_HEADER_BYTES + (uint64_t)common * 4u),
+        else if (fseeko(fp, (off_t)(DS41_ROWS_TOKENS_OFFSET + (uint64_t)common * 4u),
                         SEEK_SET) != 0)
             fail = "failed to seek V4.1 row file";
         for (uint32_t i = common; !fail && !rc && i < pos; i++)
             rc = payload_write_u32(fp, (uint32_t)tokens->v[i], err, errlen);
         if (!fail && !rc) rc = ds41_rows_copy(fp, g, g->ctx, common, pos, true, buf, err, errlen);
-        if (!fail && !rc && !(ds41_rows_flush(fp) && ds41_rows_write_header(fp, g->ctx, pos)))
+        if (!fail && !rc && !ds41_rows_write_images(fp, images, (uint32_t)image_count))
+            fail = "failed to write V4.1 row file vision table";
+        if (!fail && !rc && !(ds41_rows_flush(fp) &&
+                              ds41_rows_write_header(fp, g->ctx, pos, (uint32_t)image_count)))
             fail = "failed to commit V4.1 row file";
     }
     free(buf);
@@ -67273,20 +67352,26 @@ static int ds41_rows_save(ds41_gpu_graph *g, const char *path, const ds4_tokens 
 }
 
 /* Open the row file for a payload, which loads only from the rows of its own
- * tokens. */
-static FILE *ds41_rows_open(const char *path, const ds4_tokens *tokens, uint32_t *ctx,
-                            uint8_t *buf, char *err, size_t errlen) {
+ * tokens and image identities. */
+static FILE *ds41_rows_open(const char *path, const ds4_tokens *tokens,
+                            const ds4_vision_identity *images, size_t image_count,
+                            uint32_t *ctx, uint8_t *buf, char *err, size_t errlen) {
     const uint32_t pos = (uint32_t)tokens->len;
-    uint32_t valid = 0;
+    uint32_t valid = 0, file_image_count = 0;
+    ds4_vision_identity file_images[DS41_ROWS_MAX_IMAGES];
     FILE *fp = path ? fopen(path, "rb") : NULL;
     if (!fp) {
         payload_set_err(err, errlen, path ? "V4.1 row file is missing"
                                           : "V4.1 snapshot needs a row file and none is set");
         return NULL;
     }
-    if (!ds41_rows_read_header(fp, ctx, &valid) || valid < pos ||
-        ds41_rows_common(fp, tokens, pos, buf) != pos) {
-        payload_set_err(err, errlen, "V4.1 row file holds a different token history");
+    if (!ds41_rows_read_header(fp, ctx, &valid, &file_image_count) ||
+        !ds41_rows_read_images(fp, file_image_count, file_images) ||
+        valid < pos ||
+        ds41_rows_common(fp, tokens, pos, buf) != pos ||
+        ds41_rows_common_vision(pos, file_images, file_image_count,
+                                images, image_count, NULL) != pos) {
+        payload_set_err(err, errlen, "V4.1 row file holds a different token or image history");
         fclose(fp);
         return NULL;
     }
@@ -67310,7 +67395,9 @@ static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
         return 1;
     }
     const bool rows_file = s->ds41_rows_path != NULL;
-    if (rows_file && ds41_rows_save(g, s->ds41_rows_path, &s->checkpoint, err, errlen))
+    if (rows_file && ds41_rows_save(g, s->ds41_rows_path, &s->checkpoint,
+                                    s->checkpoint_images, s->checkpoint_image_count,
+                                    err, errlen))
         return 1;
     const uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS] = {
         DS4_SESSION_PAYLOAD_MAGIC, DS4_SESSION_PAYLOAD_VERSION,
@@ -67334,7 +67421,9 @@ static int ds41_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
 }
 
 static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
-                              uint64_t remaining, char *err, size_t errlen) {
+                              uint64_t remaining,
+                              const ds4_vision_identity *images, size_t image_count,
+                              char *err, size_t errlen) {
     ds41_gpu_graph *g = &s->ds41_graph;
     const uint32_t pos = h[7];
     const bool rows_file = h[12] == DS41_PAYLOAD_ROWS_FILE;
@@ -67362,7 +67451,8 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
     uint32_t rows_ctx = 0;
     /* Checked before the live state is given up. */
     if (!rc && rows_file &&
-        !(rows = ds41_rows_open(s->ds41_rows_path, &tokens, &rows_ctx, buf, err, errlen)))
+        !(rows = ds41_rows_open(s->ds41_rows_path, &tokens, images, image_count,
+                                &rows_ctx, buf, err, errlen)))
         rc = 1;
     if (!rc && !ds4_gpu_synchronize()) rc = 1;
     if (!rc) {
@@ -67520,7 +67610,9 @@ bool ds4_session_disk_rows_current(ds4_session *s) {
     if (s && s->ds41_rows_path) {
         uint32_t ctx;
         uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
-        FILE *rows = ds41_rows_open(s->ds41_rows_path, &s->checkpoint, &ctx, buf, NULL, 0);
+        FILE *rows = ds41_rows_open(s->ds41_rows_path, &s->checkpoint,
+                                    s->checkpoint_images, s->checkpoint_image_count,
+                                    &ctx, buf, NULL, 0);
         free(buf);
         if (!rows) return false;
         fclose(rows);
@@ -68202,12 +68294,53 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
 #endif
 }
 
-int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
+static bool ds4_vision_identities_valid(const ds4_vision_identity *images,
+                                        size_t image_count, uint64_t max_tokens) {
+    if (image_count == 0) return true;
+    if (!images || image_count > 256u) return false;
+    uint64_t prev_end = 0;
+    for (size_t i = 0; i < image_count; i++) {
+        const uint64_t start = images[i].token_start;
+        const uint64_t count = images[i].token_count;
+        if (count == 0 || start < prev_end || UINT64_MAX - start < count)
+            return false;
+        const uint64_t end = start + count;
+        if (max_tokens != UINT64_MAX && end > max_tokens) return false;
+        prev_end = end;
+    }
+    return true;
+}
+
+static bool ds4_session_restore_vision_identities(ds4_session *s,
+                                                  const ds4_vision_identity *images,
+                                                  size_t image_count) {
+    if (!ds4_vision_identities_valid(images, image_count,
+                                     (uint64_t)s->checkpoint.len))
+        return false;
+    ds4_vision_identity *copy = NULL;
+    if (image_count != 0) {
+        copy = calloc(image_count, sizeof(copy[0]));
+        if (!copy) return false;
+        memcpy(copy, images, image_count * sizeof(copy[0]));
+    }
+    free(s->checkpoint_images);
+    s->checkpoint_images = copy;
+    s->checkpoint_image_count = image_count;
+    return true;
+}
+
+static int ds4_session_load_payload_core(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                         const ds4_vision_identity *images, size_t image_count,
+                                         char *err, size_t errlen) {
     if (!s || !fp) {
         payload_set_err(err, errlen, "invalid session payload load");
         return 1;
     }
     if (s->distributed) {
+        if (image_count != 0) {
+            payload_set_err(err, errlen, "distributed checkpoint restore does not support multimodal payloads");
+            return 1;
+        }
         return ds4_dist_session_load_payload(s->distributed, s, fp, payload_bytes, err, errlen);
     }
     uint64_t remaining = payload_bytes;
@@ -68220,6 +68353,10 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         return 1;
     }
     if (s->engine && s->engine->tp.active) {
+        if (image_count != 0) {
+            payload_set_err(err, errlen, "TP checkpoint rebuild does not support multimodal payloads");
+            return 1;
+        }
         /* A local payload cannot restore another rank's caches. Keep the exact
          * saved tokens, consume the payload (leaving trailers readable), and
          * rebuild both ranks through the ordinary mirrored sync protocol. */
@@ -68247,7 +68384,11 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
         return rc;
     }
 #ifdef DS4_HAS_DEEPSEEK41_GPU
-    if (ds4_session_is_ds41(s)) return ds41_load_payload(s, fp, h, remaining, err, errlen);
+    if (ds4_session_is_ds41(s))
+        return ds41_load_payload(s, fp, h, remaining, images, image_count, err, errlen);
+#else
+    (void)images;
+    (void)image_count;
 #endif
     if (ds4_session_is_qwen4(s)) {
 #ifndef DS4_HAS_QWEN4_GPU
@@ -68829,6 +68970,28 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
     metal_graph_dspark_cache_reset(g);
     return 0;
 #endif
+}
+
+int ds4_session_load_payload_with_vision(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                         const ds4_vision_identity *images, size_t image_count,
+                                         char *err, size_t errlen) {
+    if (!ds4_vision_identities_valid(images, image_count, UINT64_MAX)) {
+        payload_set_err(err, errlen, "invalid multimodal checkpoint image metadata");
+        return 1;
+    }
+    int rc = ds4_session_load_payload_core(s, fp, payload_bytes, images, image_count,
+                                           err, errlen);
+    if (rc != 0) return rc;
+    if (!ds4_session_restore_vision_identities(s, images, image_count)) {
+        ds4_session_invalidate(s);
+        payload_set_err(err, errlen, "multimodal checkpoint image span exceeds restored tokens");
+        return 1;
+    }
+    return 0;
+}
+
+int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen) {
+    return ds4_session_load_payload_with_vision(s, fp, payload_bytes, NULL, 0, err, errlen);
 }
 
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen) {
@@ -77535,6 +77698,12 @@ bool ds4_engine_has_vision(ds4_engine *e) {
     return e && e->vision_ready;
 }
 
+int ds4_engine_vision_wrapper_tokens(ds4_engine *e) {
+    if (!e) return 0;
+    return (e->vision_kind == DS4_VISION_GLM53 ||
+            e->vision_kind == DS4_VISION_QWEN4) ? 1 : 0;
+}
+
 void ds4_vision_embedding_free(ds4_vision_embedding *embedding) {
     if (!embedding) return;
     free(embedding->data);
@@ -80869,6 +81038,19 @@ bool ds4_session_rebase_vision_state(const ds4_session *s,
 
 bool ds4_session_has_vision_state(const ds4_session *s) {
     return s && (s->checkpoint_image_count != 0 || s->sync_image_count != 0);
+}
+
+bool ds4_session_syncing_vision(const ds4_session *s) {
+    return s && s->sync_image_count != 0;
+}
+
+const ds4_vision_identity *ds4_session_vision_identities(const ds4_session *s,
+                                                         size_t *count_out) {
+    if (count_out) *count_out = 0;
+    if (!s || !s->checkpoint_valid || !s->checkpoint_image_count || !s->checkpoint_images)
+        return NULL;
+    if (count_out) *count_out = s->checkpoint_image_count;
+    return s->checkpoint_images;
 }
 
 static bool ds4_session_vision_range_overlaps(

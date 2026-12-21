@@ -15,6 +15,11 @@
 #define DS4_KVSTORE_EXT_RESPONSES_VISIBLE (1u << 1)
 #define DS4_KVSTORE_EXT_THINKING_VISIBLE  (1u << 2)
 #define DS4_KVSTORE_EXT_SESSION_TITLE     (1u << 3)
+#define DS4_KVSTORE_EXT_VISION_STATE      (1u << 4)
+
+/* Canonical fixed-width disk-key placeholder for one image:
+ * \x1fDS4IMG:<64-hex-sha256>:<10-digit-token-count>\x1f (84 bytes). */
+#define DS4_KVSTORE_IMAGE_TAG_BYTES 84u
 
 typedef enum {
     DS4_KVSTORE_REASON_UNKNOWN   = 0,
@@ -105,6 +110,7 @@ typedef struct {
 typedef struct {
     int tokens;
     uint32_t text_bytes;
+    uint32_t image_count;
     uint8_t quant_bits;
     uint8_t ext_flags;
     double load_ms;
@@ -127,6 +133,15 @@ void ds4_kvstore_entry_free(ds4_kvstore_entry *e);
 char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
                                      const ds4_tokens *tokens,
                                      size_t *out_len);
+void ds4_kvstore_format_image_tag(const uint8_t fingerprint[32],
+                                  uint32_t token_count,
+                                  char out[DS4_KVSTORE_IMAGE_TAG_BYTES + 1]);
+char *ds4_kvstore_render_tokens_text_with_vision(
+        ds4_engine *engine,
+        const ds4_tokens *tokens,
+        const ds4_vision_identity *images,
+        size_t image_count,
+        size_t *out_len);
 bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
                                    const char *prefix, size_t prefix_len);
 void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n);
@@ -168,6 +183,10 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
                        const ds4_kvstore_eviction_context *incoming);
 int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
                                  int model_id, int quant_bits, int ctx_size);
+int ds4_kvstore_find_text_prefix_for_vision(ds4_kvstore *kc,
+                                            const char *prompt_text,
+                                            int model_id, int quant_bits,
+                                            int ctx_size, bool allow_vision);
 
 bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                         ds4_engine *engine,
@@ -205,6 +224,16 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                               ds4_kvstore_load_result *result,
                               const ds4_kvstore_trailer_hooks *hooks,
                               bool responses_protocol);
+int ds4_kvstore_try_load_text_with_vision(ds4_kvstore *kc,
+                                          ds4_engine *engine,
+                                          ds4_session *session,
+                                          const char *prompt_text,
+                                          const ds4_vision_span *images,
+                                          size_t image_count,
+                                          ds4_tokens *effective_prompt,
+                                          ds4_kvstore_load_result *result,
+                                          const ds4_kvstore_trailer_hooks *hooks,
+                                          bool responses_protocol);
 void ds4_kvstore_load_result_free(ds4_kvstore_load_result *result);
 
 bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,

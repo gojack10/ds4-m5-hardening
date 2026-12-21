@@ -193,6 +193,12 @@ typedef struct {
 
 typedef struct {
     uint32_t token_start;
+    uint32_t token_count;
+    uint8_t fingerprint[32];
+} ds4_vision_identity;
+
+typedef struct {
+    uint32_t token_start;
     ds4_vision_embedding embedding;
 } ds4_vision_span;
 
@@ -262,6 +268,8 @@ uint64_t ds4_engine_hidden_f32_values(ds4_engine *e);
 int ds4_engine_embd_dim(ds4_engine *e);
 uint64_t ds4_engine_model_bytes(ds4_engine *e);
 bool ds4_engine_has_vision(ds4_engine *e);
+/* Number of start/end wrapper tokens surrounding each image's token span. */
+int ds4_engine_vision_wrapper_tokens(ds4_engine *e);
 int ds4_engine_vision_encode_file(ds4_engine *e,
                                   const char *path,
                                   ds4_vision_embedding *out,
@@ -507,8 +515,14 @@ bool ds4_session_vision_fingerprint_prefix_matches(const ds4_session *s,
 bool ds4_session_rebase_vision_state(const ds4_session *s,
                                      ds4_vision_span *images, size_t image_count);
 /* True while a session contains, or is actively syncing, image-conditioned
- * state. Such state must not be written to the text-keyed disk KV cache. */
+ * state. */
 bool ds4_session_has_vision_state(const ds4_session *s);
+/* True only while a multimodal sync is actively in flight (before checkpoint
+ * image identities are committed). */
+bool ds4_session_syncing_vision(const ds4_session *s);
+/* Committed image identities for the current valid checkpoint, or NULL/0. */
+const ds4_vision_identity *ds4_session_vision_identities(const ds4_session *s,
+                                                         size_t *count_out);
 bool ds4_session_rewrite_requires_rebuild(int live_len, int canonical_len, int common);
 ds4_session_rewrite_result ds4_session_rewrite_from_common(
         ds4_session *s, const ds4_tokens *prompt, int common,
@@ -726,6 +740,9 @@ int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,
 void ds4_session_payload_file_free(ds4_session_payload_file *payload);
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
+int ds4_session_load_payload_with_vision(ds4_session *s, FILE *fp, uint64_t payload_bytes,
+                                         const ds4_vision_identity *images, size_t image_count,
+                                         char *err, size_t errlen);
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);
 void ds4_session_snapshot_free(ds4_session_snapshot *snap);
