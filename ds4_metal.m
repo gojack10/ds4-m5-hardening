@@ -39968,6 +39968,7 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(
             pfx_stream_gen = env_gen;
         }
         if (pfx_stream_mode == 1 || pfx_stream_mode == 2 || pfx_stream_mode == 4 ||
+            pfx_stream_mode == 5 ||
             pfx_stream_nsg != (int)g_moe_q2k_sum6_nsg) {
             const char *fn_name;
             if (exec_is_prefix) {
@@ -39975,20 +39976,22 @@ static int ds4_gpu_encode_mul_mv_addr_q2_sum6_masked(
                     pfx_stream_mode == 1 ? "kernel_mul_mv_addr_q2_K_sum6_prefix_stream_nr1" :
                     pfx_stream_mode == 2 ? "kernel_mul_mv_addr_q2_K_sum6_prefix_stream_nr2" :
                     pfx_stream_mode == 4 ? "kernel_mul_mv_addr_q2_K_sum6_prefix_stream_nr4" :
+                    pfx_stream_mode == 5 ? "kernel_mul_mv_addr_q2_K_sum6_prefix_nb9_nr2" :
                                            "kernel_mul_mv_addr_q2_K_sum6_prefix_f32";
             } else {
                 fn_name =
                     pfx_stream_mode == 1 ? "kernel_mul_mv_addr_q2_K_sum6_masked_stream_nr1" :
                     pfx_stream_mode == 2 ? "kernel_mul_mv_addr_q2_K_sum6_masked_stream_nr2" :
                     pfx_stream_mode == 4 ? "kernel_mul_mv_addr_q2_K_sum6_masked_stream_nr4" :
+                    pfx_stream_mode == 5 ? "kernel_mul_mv_addr_q2_K_sum6_masked_nb9_nr2" :
                                            "kernel_mul_mv_addr_q2_K_sum6_masked_f32";
             }
             id<MTLComputePipelineState> pfx_pso =
                 ds4_gpu_get_mul_mv_pipeline(fn_name, (int16_t)pfx_stream_nsg);
             if (pfx_pso && pfx_pso.maxTotalThreadsPerThreadgroup >= 32u * (NSUInteger)pfx_stream_nsg) {
                 exec_pipeline = pfx_pso;
-                exec_nr0 = (pfx_stream_mode == 1 || pfx_stream_mode == 2 || pfx_stream_mode == 4)
-                    ? (NSUInteger)pfx_stream_mode : 4u;
+                exec_nr0 = (pfx_stream_mode == 1) ? 1u :
+                           (pfx_stream_mode == 2 || pfx_stream_mode == 5) ? 2u : 4u;
                 exec_nsg = (NSUInteger)pfx_stream_nsg;
                 exec_smem = 0u;
             }
