@@ -43723,6 +43723,8 @@ static bool ds41_moe_batch_impl(ds41_gpu_graph *g, const ds4_model *m,
     if (!(routed || (ds41_router_batch(g, m, l, count) && ds41_route_batch(g, m, l, count))))
         return false;
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    const bool demand_split = demand_stage && count >= 32u &&
+        getenv("DS4_METAL_DISABLE_DEMAND_STAGE_OVERLAP") == NULL;
     if (demand_stage) {
         if (!ds4_gpu_end_commands()) return false;
         const int32_t *sel = ds4_gpu_tensor_contents(b->selected);
@@ -43736,7 +43738,11 @@ static bool ds41_moe_batch_impl(ds41_gpu_graph *g, const ds4_model *m,
         }
         const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(
             m, l, il, gate_row * DS4_N_FF_EXP, down_row * DS4_N_EMBD);
-        if (!ds4_gpu_stream_prefill_stage_start_masked(&table, used_mask)) return false;
+        if (demand_split) {
+            if (!ds4_gpu_stream_prefill_stage_start_masked_split(&table, used_mask)) return false;
+        } else {
+            if (!ds4_gpu_stream_prefill_stage_start_masked(&table, used_mask)) return false;
+        }
         if (!ds4_gpu_begin_commands()) return false;
     }
 #else
@@ -43758,7 +43764,7 @@ static bool ds41_moe_batch_impl(ds41_gpu_graph *g, const ds4_model *m,
           ds41_shared_down_batch(b, m, l, count)));
     if (!shared_ok) return false;
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (demand_stage) {
+    if (demand_stage && !demand_split) {
         if (!ds4_gpu_flush_commands()) return false;
         if (!ds4_gpu_stream_prefill_stage_join(il)) return false;
     }
@@ -44078,12 +44084,40 @@ static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
     for (uint32_t e = 0; e < DS4_N_EXPERT; e++) freq_sum += layer_freq[e];
     if (freq_sum == 0) return true;
     const uint64_t norm_target = (uint64_t)DS4_N_EXPERT_USED * 4096ull;
-    for (uint32_t e = 0; e < DS4_N_EXPERT; e++) {
-        if (layer_freq[e] == 0) continue;
-        uint64_t sc = ((uint64_t)layer_freq[e] * norm_target + freq_sum / 2ull) / freq_sum;
-        if (sc == 0) sc = 1;
-        if (sc > 4096ull) sc = 4096ull;
-        scores[e] = (uint32_t)sc;
+    float gamma = 1.0f;
+    float deep_bonus = 0.0f;
+    const char *env_g = getenv("DS4_METAL_SEED_GAMMA");
+    if (env_g && *env_g) gamma = strtof(env_g, NULL);
+    const char *env_db = getenv("DS4_METAL_SEED_DEEP_BONUS");
+    if (env_db && *env_db) deep_bonus = strtof(env_db, NULL);
+    const double layer_mult = 1.0 + (double)deep_bonus * ((double)il / (double)(DS4_N_LAYER - 1u));
+    if (gamma != 1.0f || deep_bonus != 0.0f) {
+        double wvals[DS4_MAX_EXPERT] = {0};
+        double wsum = 0.0;
+        for (uint32_t e = 0; e < DS4_N_EXPERT; e++) {
+            if (layer_freq[e] == 0) continue;
+            const double v = (gamma == 1.0f) ? (double)layer_freq[e] : pow((double)layer_freq[e], (double)gamma);
+            wvals[e] = v;
+            wsum += v;
+        }
+        if (wsum > 0.0) {
+            const double scale = (double)norm_target * layer_mult / wsum;
+            for (uint32_t e = 0; e < DS4_N_EXPERT; e++) {
+                if (wvals[e] == 0.0) continue;
+                uint64_t sc = (uint64_t)(wvals[e] * scale + 0.5);
+                if (sc == 0) sc = 1;
+                if (sc > 4096ull) sc = 4096ull;
+                scores[e] = (uint32_t)sc;
+            }
+        }
+    } else {
+        for (uint32_t e = 0; e < DS4_N_EXPERT; e++) {
+            if (layer_freq[e] == 0) continue;
+            uint64_t sc = ((uint64_t)layer_freq[e] * norm_target + freq_sum / 2ull) / freq_sum;
+            if (sc == 0) sc = 1;
+            if (sc > 4096ull) sc = 4096ull;
+            scores[e] = (uint32_t)sc;
+        }
     }
     int32_t experts[DS4_MAX_EXPERT];
     uint32_t priority[DS4_MAX_EXPERT];
@@ -44424,6 +44458,33 @@ static uint32_t ds41_encoder_chunk_cap(const ds41_gpu_graph *g, uint32_t count) 
     return g->prefill_cap;
 }
 
+static uint32_t ds41_suffix_layer_first(
+        uint32_t total_count, uint32_t initial_start, uint32_t chunk, uint32_t il,
+        bool decoder_suffix, bool suffix_all, bool medium_suffix, bool dspark) {
+    if (!decoder_suffix || il < 20u) return 0u;
+    const uint32_t final_rows = medium_suffix || dspark ? 128u : 1u;
+    const uint32_t needed = final_rows + (DS4_N_LAYER - 1u - il) * 127u;
+    uint32_t first = needed < total_count ? total_count - needed : 0u;
+    if (suffix_all) {
+        /* Skip the plain schedule's chunks before the cut and start
+         * the cut chunk at a 128-row boundary of the sequence (the
+         * compressor blocks), keeping 256+ rows: below that, router
+         * and expert kernels change. Its rows pick kernels as the
+         * whole chunk would (plan_rows below). */
+        const uint32_t cs = first - first % chunk;
+        const uint32_t ce = total_count - cs < chunk ? total_count : cs + chunk;
+        if (ce - first < 256u) first = ce - cs > 256u ? ce - 256u : cs;
+        const uint32_t over = (initial_start + first) % 128u;
+        first = first - cs >= over ? first - over : cs;
+        if (first < 128u) first = 0u;
+    }
+    /* short sweeps prune whole tiles and warm a complete one, keeping
+     * the partitions the plain schedule would have used */
+    const bool short_sweep = total_count < 8192u && !ds41_short_sweep_off() && !suffix_all;
+    if (short_sweep) first -= first % (medium_suffix ? chunk : 2048u);
+    return first;
+}
+
 /* Process rows in causal order within each layer. Selection/candidate rows
  * travel down the stack with their token, while only source layers append KV.
  * A failed partial chunk cannot be snapshotted: its layers have different
@@ -44439,14 +44500,25 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
      * (DS4_METAL_DISABLE_V41_SUFFIX_ALL=1: whole tiles only). Fresh prompts
      * of 384-511 rows changed the output, so pruning starts at 512. */
     static int suffix_all_off = -1;
+    static int stream_suffix_off = -1;
     static uint64_t suffix_all_gen = UINT64_MAX;
     const uint64_t env_gen = ds4_env_generation();
     if (suffix_all_off < 0 || suffix_all_gen != env_gen) {
-        suffix_all_off = getenv("DS4_METAL_DISABLE_V41_SUFFIX_ALL") != NULL;
+        const char *e_sa = getenv("DS4_METAL_DISABLE_V41_SUFFIX_ALL");
+        const char *e_ss = getenv("DS4_METAL_DISABLE_V41_STREAM_SUFFIX_ALL");
+        suffix_all_off = (e_sa && *e_sa && strcmp(e_sa, "0") != 0);
+        stream_suffix_off = (e_ss && *e_ss && strcmp(e_ss, "0") != 0);
         suffix_all_gen = env_gen;
     }
+    const bool allow_stream_suffix =
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+        !stream_suffix_off && !g->encoder_resident && !g->verify_prefix &&
+        ds4_gpu_stream_prefill_stage_supported();
+#else
+        false;
+#endif
     const bool suffix_all = !suffix_all_off && !getenv("DS4_METAL_DISABLE_V41_DECODER_SUFFIX") &&
-        !g->quality && g->tp_world == 1 && !g->streaming &&
+        !g->quality && g->tp_world == 1 && (!g->streaming || allow_stream_suffix) &&
         !g->image_count && total_count >= 512u && total_count < 8192u && total_count <= g->carry_cap;
     const bool wide = total_count > encoder_chunk || suffix_all;
     if ((!g->valid && !resume_encoder) || !total_count || (wide && total_count > g->carry_cap) ||
@@ -44525,8 +44597,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         if (uniform && ds4_gpu_stream_prefill_stage_begin(end_layer, DS4_N_EXPERT, gate_eb, down_eb)) {
             /* Medium single-chunk prefills (<=1024 tokens) touch only ~50% of experts and
              * are heavily SSD-bound: route first and read only actually-selected uncached
-             * experts while overlapping shared FFN on the GPU. */
-            if (!wide && !decoder_suffix && total_count <= encoder_chunk && total_count <= 1024u) {
+             * experts while overlapping cached MoE + shared FFN on the GPU. */
+            if (total_count <= encoder_chunk && total_count <= 1024u) {
                 cache_sweep = true;
                 demand_stage = true;
             } else {
@@ -44545,6 +44617,9 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         (cache_sweep ? metal_graph_stream_map_decode_static_all(m, w)
                      : metal_graph_stream_map_token(m, w));
     metal_graph_stream_prepare_slot prepare = {0};
+    uint32_t tail_demand_max = 768u;
+    const char *tdm_env = getenv("DS4_METAL_TAIL_DEMAND_MAX_ROWS");
+    if (tdm_env && *tdm_env) tail_demand_max = (uint32_t)strtoul(tdm_env, NULL, 10);
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         if (cancel && cancel(cancel_ud)) { ok = false; break; }
         if (encoder_only && il == 20u) {
@@ -44561,12 +44636,30 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             ds41_engram_prefetch_start(&engram_prefetch, g, 1, total_count);
         const uint64_t ns0 = want_layer_timing ? ds4_profile_now() : 0;
         const double t0 = (profile && !ns0) ? now_sec() : 0;
+        const uint32_t chunk = wide && il >= 20u && encoder_chunk > 2048u ? 2048u : encoder_chunk;
+        const uint32_t first = ds41_suffix_layer_first(
+            total_count, initial_start, chunk, il, decoder_suffix, suffix_all, medium_suffix, g->dspark);
+        const uint32_t layer_rows = total_count - first;
+        const uint32_t layer_first_span = suffix_all ? (chunk - first % chunk) : chunk;
+        const bool layer_demand = demand_stage ||
+            (cache_sweep && suffix_all && il >= 20u && tail_demand_max > 0u &&
+             layer_rows <= tail_demand_max && layer_rows <= layer_first_span);
+        bool next_layer_demand = demand_stage;
+        if (!next_layer_demand && cache_sweep && suffix_all && il + 1u < end_layer &&
+            il + 1u >= 20u && tail_demand_max > 0u) {
+            const uint32_t n_chunk = wide && (il + 1u) >= 20u && encoder_chunk > 2048u ? 2048u : encoder_chunk;
+            const uint32_t n_first = ds41_suffix_layer_first(
+                total_count, initial_start, n_chunk, il + 1u, decoder_suffix, suffix_all, medium_suffix, g->dspark);
+            const uint32_t n_rows = total_count - n_first;
+            const uint32_t n_span = suffix_all ? (n_chunk - n_first % n_chunk) : n_chunk;
+            next_layer_demand = (n_rows <= tail_demand_max && n_rows <= n_span);
+        }
         if (g->streaming) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
             if (cache_sweep) {
-                if (!demand_stage) {
+                if (!layer_demand) {
                     ok = ds4_gpu_stream_prefill_stage_join(il) != 0;
-                    if (ok && il + 1u < end_layer) {
+                    if (ok && il + 1u < end_layer && !next_layer_demand) {
                         const ds4_gpu_stream_expert_table next_table =
                             graph_stream_expert_table_make(m, &w->layer[il + 1u], il + 1u,
                                 routed_expert_row_bytes(w->layer[il + 1u].ffn_gate_exps) * DS4_N_FF_EXP,
@@ -44626,34 +44719,12 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         }
         const uint64_t ns_map = want_layer_timing ? ds4_profile_now() : 0;
         const double t_map = (profile && !ns_map) ? now_sec() : 0;
-        /* Keep the decoder suffix's established matrix partitions; unlike
-         * the encoder, its shrinking tail is not aligned to large tiles. */
-        const uint32_t chunk = wide && il >= 20u && encoder_chunk > 2048u ? 2048u : encoder_chunk;
-        uint32_t first = 0;
         if (ok && decoder_suffix && il >= 20u) {
             if (il == 20u)
                 ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
                     0, total_count, true, batch_hc, batch_attention, cancel, cancel_ud);
-            const uint32_t final_rows = medium_suffix || g->dspark ? 128u : 1u;
-            const uint32_t needed = final_rows + (DS4_N_LAYER - 1u - il) * 127u;
-            first = needed < total_count ? total_count - needed : 0u;
-            if (suffix_all) {
-                /* Skip the plain schedule's chunks before the cut and start
-                 * the cut chunk at a 128-row boundary of the sequence (the
-                 * compressor blocks), keeping 256+ rows: below that, router
-                 * and expert kernels change. Its rows pick kernels as the
-                 * whole chunk would (plan_rows below). */
-                const uint32_t cs = first - first % chunk;
-                const uint32_t ce = total_count - cs < chunk ? total_count : cs + chunk;
-                if (ce - first < 256u) first = ce - cs > 256u ? ce - 256u : cs;
-                const uint32_t over = (initial_start + first) % 128u;
-                first = first - cs >= over ? first - over : cs;
-            }
-            /* short sweeps prune whole tiles and warm a complete one, keeping
-             * the partitions the plain schedule would have used */
             const bool short_sweep = total_count < 8192u && !ds41_short_sweep_off() && !suffix_all;
-            if (short_sweep) first -= first % (medium_suffix ? chunk : 2048u);
-            uint32_t warm = short_sweep ? 128u : 127u;
+            uint32_t warm = (short_sweep || suffix_all) ? 128u : 127u;
             /* rows before the sweep are already in the window ring */
             if (warm > first) warm = first;
             if (ok && first) ok = ds41_decoder_prepare(g, m, &w->layer[il], il, initial_start,
@@ -44669,6 +44740,9 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             const uint32_t chunk_rows = total_count - (off - off % chunk) < chunk ?
                 total_count - (off - off % chunk) : chunk;
             g->plan_rows = suffix_all ? chunk_rows : 0u;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+            ds4_gpu_set_prefill_plan_rows(g->plan_rows);
+#endif
             const uint32_t start = initial_start + off;
             g->pos = start;
             ds41_prefill_row active = {0};
@@ -44822,7 +44896,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             }
             if (ok && batch_moe) {
                 ok = ds41_moe_batch_impl(g, m, &w->layer[il], il, count, false, true,
-                                         !g->verify_prefix, demand_stage);
+                                         !g->verify_prefix, layer_demand);
                 DS41_STAGE("shared/routed ffn");
                 if (ok && batch_hc) {
                     ok = ds4_gpu_add_tensor(active.block, active.routed, active.shared, count * DS4_N_EMBD) &&
@@ -44885,12 +44959,26 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                         bias_t->abs_offset + (uint64_t)DS4_N_EXPERT * sizeof(float) <= m->size)
                         ? (const float *)((const uint8_t *)m->map + bias_t->abs_offset) : NULL;
                     const uint32_t scale16 = bias_f ? 16u : 1u;
-                    const float soft_delta = 0.06f;
-                    const float inv_delta = 1.0f / soft_delta;
-                    const float soft_alpha = 0.30f;
+                    float seed_tau = 256.0f;
+                    float seed_rec = 6.0f;
+                    float soft_delta = 0.06f;
+                    float soft_alpha = 0.30f;
+                    uint32_t soft_rem = 1024u;
+                    const char *e_tau = getenv("DS4_METAL_SEED_TAU");
+                    if (e_tau && *e_tau) seed_tau = strtof(e_tau, NULL);
+                    const char *e_rec = getenv("DS4_METAL_SEED_REC");
+                    if (e_rec && *e_rec) seed_rec = strtof(e_rec, NULL);
+                    const char *e_sd = getenv("DS4_METAL_SEED_SOFT_DELTA");
+                    if (e_sd && *e_sd) soft_delta = strtof(e_sd, NULL);
+                    const char *e_sa = getenv("DS4_METAL_SEED_SOFT_ALPHA");
+                    if (e_sa && *e_sa) soft_alpha = strtof(e_sa, NULL);
+                    const char *e_sr = getenv("DS4_METAL_SEED_SOFT_REM");
+                    if (e_sr && *e_sr) soft_rem = (uint32_t)strtoul(e_sr, NULL, 10);
+                    const float inv_delta = soft_delta > 0.0f ? (1.0f / soft_delta) : 0.0f;
+                    const float inv_tau = seed_tau > 0.0f ? (1.0f / seed_tau) : 0.0f;
                     for (uint32_t t = 0; t < count; t++) {
                         const uint32_t rem = total_count - (off + t);
-                        const uint32_t w_tok = 1u + (uint32_t)(6.0f * expf(-(float)rem / 256.0f) + 0.5f);
+                        const uint32_t w_tok = 1u + (uint32_t)(seed_rec * expf(-(float)rem * inv_tau) + 0.5f);
                         const uint32_t w_hard = w_tok * scale16;
                         layer_weight_total += w_hard;
                         float s_min = 1e30f;
@@ -44905,7 +44993,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                             }
                         }
                         if (!ok) break;
-                        if (p_row && rem <= 1024u) {
+                        if (p_row && rem <= soft_rem && soft_alpha > 0.0f && soft_delta > 0.0f) {
                             const float cut = s_min - soft_delta;
                             const float w_soft = (float)w_hard * soft_alpha;
                             for (uint32_t e = 0; e < DS4_N_EXPERT; e++) {
@@ -44975,6 +45063,9 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         if (cache_sweep) ds4_gpu_stream_prefill_stage_release(il);
 #endif
         g->plan_rows = 0;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+        ds4_gpu_set_prefill_plan_rows(0u);
+#endif
     }
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     if (cache_sweep) ds4_gpu_stream_prefill_stage_end();
