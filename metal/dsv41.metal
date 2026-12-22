@@ -143,21 +143,22 @@ kernel void kernel_dsv41_router_one_384(
     probs[col] = p;
     const float sc = args.has_bias ? p + bias[col] : p;
 
-    /* Layout in shmem_f32 (1280 B): sh_s[96], sh_p[96], sh_i[96], quotient[32]. */
+    /* Layout in shmem_f32 (1568 B): sh_s[120], sh_p[120], sh_i[120], quotient[32]. */
     threadgroup float *sh_s = shmem_f32;
-    threadgroup float *sh_p = sh_s + 96;
-    threadgroup uint  *sh_i = (threadgroup uint *)(sh_p + 96);
-    threadgroup float *sh_q = sh_p + 192;
+    threadgroup float *sh_p = sh_s + 120;
+    threadgroup uint  *sh_i = (threadgroup uint *)(sh_p + 120);
+    threadgroup float *sh_q = sh_p + 240;
 
+    const uint n_pick = (args.seq_value != 0u && args.top_k == 6u) ? 10u : args.top_k;
     bool active = true;
-    for (uint k = 0u; k < args.top_k; ++k) {
+    for (uint k = 0u; k < n_pick; ++k) {
         const float cur_s = active ? sc : -INFINITY;
         const float smax = simd_max(cur_s);
         const uint cand = (active && cur_s == smax) ? col : 0xffffffffu;
         const uint win = simd_min(cand);
         const float win_p = simd_broadcast(p, (ushort)(win & 31u));
         if (lane == 0u) {
-            const uint slot = (uint)sgitg * 8u + k;
+            const uint slot = (uint)sgitg * 10u + k;
             sh_s[slot] = smax;
             sh_p[slot] = win_p;
             sh_i[slot] = win;
@@ -169,13 +170,14 @@ kernel void kernel_dsv41_router_one_384(
 
     if (sgitg == 0u) {
         uint cursor = 0u;
-        float cur_s = (lane < 12u) ? sh_s[(uint)lane * 8u] : -INFINITY;
-        float cur_p = (lane < 12u) ? sh_p[(uint)lane * 8u] : 0.0f;
-        uint  cur_i = (lane < 12u) ? sh_i[(uint)lane * 8u] : 0xffffffffu;
+        float cur_s = (lane < 12u) ? sh_s[(uint)lane * 10u] : -INFINITY;
+        float cur_p = (lane < 12u) ? sh_p[(uint)lane * 10u] : 0.0f;
+        uint  cur_i = (lane < 12u) ? sh_i[(uint)lane * 10u] : 0xffffffffu;
         int32_t sel_idx = 0;
         float sel_prob = 0.0f;
+        float sel_score = 0.0f;
 
-        for (uint pick = 0u; pick < args.top_k; ++pick) {
+        for (uint pick = 0u; pick < n_pick; ++pick) {
             const float gmax = simd_max(cur_s);
             const uint cand = (lane < 12u && cur_s == gmax) ? cur_i : 0xffffffffu;
             const uint win_idx = simd_min(cand);
@@ -183,8 +185,8 @@ kernel void kernel_dsv41_router_one_384(
             const float win_prob = simd_broadcast(cur_p, win_sg);
             if (lane == win_sg) {
                 cursor += 1u;
-                if (cursor < args.top_k) {
-                    const uint slot = (uint)lane * 8u + cursor;
+                if (cursor < n_pick) {
+                    const uint slot = (uint)lane * 10u + cursor;
                     cur_s = sh_s[slot];
                     cur_p = sh_p[slot];
                     cur_i = sh_i[slot];
@@ -197,6 +199,7 @@ kernel void kernel_dsv41_router_one_384(
             if ((uint)lane == pick) {
                 sel_idx = (int32_t)win_idx;
                 sel_prob = win_prob;
+                sel_score = gmax;
             }
         }
 
@@ -215,6 +218,17 @@ kernel void kernel_dsv41_router_one_384(
                 if (lane == 0u) {
                     poll_out[2u + k] = (uint)id_k;
                     cksum ^= ((uint)id_k + 0x7f4a7c15u) * (k + 1u);
+                }
+            }
+            if (n_pick == 10u) {
+                const float s6 = simd_broadcast(sel_score, 5u);
+                for (uint r = 0u; r < 4u; ++r) {
+                    const int32_t rid = simd_broadcast(sel_idx, (ushort)(6u + r));
+                    const float sr = simd_broadcast(sel_score, (ushort)(6u + r));
+                    if (lane == 0u) {
+                        poll_out[8u + r] = (uint)rid;
+                        poll_out[12u + r] = as_type<uint>(s6 - sr);
+                    }
                 }
             }
             if (lane == 0u) {

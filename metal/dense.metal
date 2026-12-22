@@ -531,42 +531,52 @@ void kernel_mul_mv_q8_0_f32_impl(
  * logical accumulators and both reductions of the NSG=4 reference kernel.
  * All physical groups then execute the last K tile, without a cross-group
  * barrier. */
+struct ds4_q8_c8 {
+    char4 a;
+    char4 b;
+};
+
+static inline ds4_q8_c8 ds4_q8_load8(device const int8_t *qs) {
+    return { char4(*(device const packed_char4 *)qs),
+             char4(*(device const packed_char4 *)(qs + 4)) };
+}
+
 template<short NB, bool ROUND_IN>
 static inline float2 ds4_q8_short_value2(
         constant ds4_metal_args_mul_mv &args,
         device const char *weights, device const char *input,
         uint row0, ushort lane) {
-    device const block_q8_0 *w0 = (device const block_q8_0 *)(weights + (uint64_t)row0 * args.nb01);
-    device const block_q8_0 *w1 = (device const block_q8_0 *)(weights + (uint64_t)(row0 + 1u) * args.nb01);
-    device const float *x = (device const float *)input;
     const short ix = lane / 4, il = lane % 4;
+    device const block_q8_0 *w0 = (device const block_q8_0 *)(weights + (uint64_t)row0 * args.nb01) + ix;
+    device const block_q8_0 *w1 = (device const block_q8_0 *)(weights + (uint64_t)(row0 + 1u) * args.nb01) + ix;
+    device const float *x = (device const float *)input + (uint)(ix * 32 + il * 8);
+    const short qs_off = il * 8;
     float p0[4] = {0.f, 0.f, 0.f, 0.f};
     float p1[4] = {0.f, 0.f, 0.f, 0.f};
     FOR_UNROLL (short tile = 0; tile < NB / 8; ++tile) {
-        const short ib = tile * 8 + ix;
-        const uint x_off = (uint)(ib * 32 + il * 8);
-        float4 yl0 = *(device const float4 *)(x + x_off);
-        float4 yl1 = *(device const float4 *)(x + x_off + 4u);
+        float4 yl0 = *(device const float4 *)(x);
+        float4 yl1 = *(device const float4 *)(x + 4u);
         if (ROUND_IN) {
             yl0 = float4(ds4_bf16_round(yl0.x), ds4_bf16_round(yl0.y),
                          ds4_bf16_round(yl0.z), ds4_bf16_round(yl0.w));
             yl1 = float4(ds4_bf16_round(yl1.x), ds4_bf16_round(yl1.y),
                          ds4_bf16_round(yl1.z), ds4_bf16_round(yl1.w));
         }
-        const packed_char4 q0a = *(device const packed_char4 *)(w0[ib].qs + il * 8);
-        const packed_char4 q0b = *(device const packed_char4 *)(w0[ib].qs + il * 8 + 4);
-        const half d0 = w0[ib].d;
-        const packed_char4 q1a = *(device const packed_char4 *)(w1[ib].qs + il * 8);
-        const packed_char4 q1b = *(device const packed_char4 *)(w1[ib].qs + il * 8 + 4);
-        const half d1 = w1[ib].d;
+        const ds4_q8_c8 q0 = ds4_q8_load8(w0->qs + qs_off);
+        const half d0 = w0->d;
+        const ds4_q8_c8 q1 = ds4_q8_load8(w1->qs + qs_off);
+        const half d1 = w1->d;
         float s0 = 0.f;
-        s0 += q0a.x * yl0.x; s0 += q0a.y * yl0.y; s0 += q0a.z * yl0.z; s0 += q0a.w * yl0.w;
-        s0 += q0b.x * yl1.x; s0 += q0b.y * yl1.y; s0 += q0b.z * yl1.z; s0 += q0b.w * yl1.w;
+        s0 += q0.a.x * yl0.x; s0 += q0.a.y * yl0.y; s0 += q0.a.z * yl0.z; s0 += q0.a.w * yl0.w;
+        s0 += q0.b.x * yl1.x; s0 += q0.b.y * yl1.y; s0 += q0.b.z * yl1.z; s0 += q0.b.w * yl1.w;
         p0[tile % 4] += s0 * d0;
         float s1 = 0.f;
-        s1 += q1a.x * yl0.x; s1 += q1a.y * yl0.y; s1 += q1a.z * yl0.z; s1 += q1a.w * yl0.w;
-        s1 += q1b.x * yl1.x; s1 += q1b.y * yl1.y; s1 += q1b.z * yl1.z; s1 += q1b.w * yl1.w;
+        s1 += q1.a.x * yl0.x; s1 += q1.a.y * yl0.y; s1 += q1.a.z * yl0.z; s1 += q1.a.w * yl0.w;
+        s1 += q1.b.x * yl1.x; s1 += q1.b.y * yl1.y; s1 += q1.b.z * yl1.z; s1 += q1.b.w * yl1.w;
         p1[tile % 4] += s1 * d1;
+        w0 += 8;
+        w1 += 8;
+        x += 256;
     }
     FOR_UNROLL (short i = 0; i < 4; ++i) {
         p0[i] = simd_sum(p0[i]);
@@ -584,38 +594,38 @@ static inline float2 ds4_q8_wide_value2(
         uint64_t nb01,
         device const char *weights, device const char *input,
         uint row0, ushort lane) {
-    device const block_q8_0 *w0 = (device const block_q8_0 *)(weights + (uint64_t)row0 * nb01);
-    device const block_q8_0 *w1 = (device const block_q8_0 *)(weights + (uint64_t)(row0 + 1u) * nb01);
-    device const float *x = (device const float *)input;
     const short ix = lane / 4, il = lane % 4;
+    device const block_q8_0 *w0 = (device const block_q8_0 *)(weights + (uint64_t)row0 * nb01) + ix;
+    device const block_q8_0 *w1 = (device const block_q8_0 *)(weights + (uint64_t)(row0 + 1u) * nb01) + ix;
+    device const float *x = (device const float *)input + (uint)(ix * 32 + il * 8);
+    const short qs_off = il * 8;
     float p0[4] = {0.f, 0.f, 0.f, 0.f};
     float p1[4] = {0.f, 0.f, 0.f, 0.f};
     for (short k = 0; k < NB / 32; ++k) {
         FOR_UNROLL (short s = 0; s < 4; ++s) {
-            const short ib = (k * 4 + s) * 8 + ix;
-            const uint x_off = (uint)(ib * 32 + il * 8);
-            float4 yl0 = float4(*(device const packed_float4 *)(x + x_off));
-            float4 yl1 = float4(*(device const packed_float4 *)(x + x_off + 4u));
+            float4 yl0 = *(device const float4 *)(x);
+            float4 yl1 = *(device const float4 *)(x + 4u);
             if (ROUND_IN) {
                 yl0 = float4(ds4_bf16_round(yl0.x), ds4_bf16_round(yl0.y),
                              ds4_bf16_round(yl0.z), ds4_bf16_round(yl0.w));
                 yl1 = float4(ds4_bf16_round(yl1.x), ds4_bf16_round(yl1.y),
                              ds4_bf16_round(yl1.z), ds4_bf16_round(yl1.w));
             }
-            const packed_char4 q0a = *(device const packed_char4 *)(w0[ib].qs + il * 8);
-            const packed_char4 q0b = *(device const packed_char4 *)(w0[ib].qs + il * 8 + 4);
-            const half d0 = w0[ib].d;
-            const packed_char4 q1a = *(device const packed_char4 *)(w1[ib].qs + il * 8);
-            const packed_char4 q1b = *(device const packed_char4 *)(w1[ib].qs + il * 8 + 4);
-            const half d1 = w1[ib].d;
+            const ds4_q8_c8 q0 = ds4_q8_load8(w0->qs + qs_off);
+            const half d0 = w0->d;
+            const ds4_q8_c8 q1 = ds4_q8_load8(w1->qs + qs_off);
+            const half d1 = w1->d;
             float s0 = 0.f;
-            s0 += q0a.x * yl0.x; s0 += q0a.y * yl0.y; s0 += q0a.z * yl0.z; s0 += q0a.w * yl0.w;
-            s0 += q0b.x * yl1.x; s0 += q0b.y * yl1.y; s0 += q0b.z * yl1.z; s0 += q0b.w * yl1.w;
+            s0 += q0.a.x * yl0.x; s0 += q0.a.y * yl0.y; s0 += q0.a.z * yl0.z; s0 += q0.a.w * yl0.w;
+            s0 += q0.b.x * yl1.x; s0 += q0.b.y * yl1.y; s0 += q0.b.z * yl1.z; s0 += q0.b.w * yl1.w;
             p0[s] += s0 * d0;
             float s1 = 0.f;
-            s1 += q1a.x * yl0.x; s1 += q1a.y * yl0.y; s1 += q1a.z * yl0.z; s1 += q1a.w * yl0.w;
-            s1 += q1b.x * yl1.x; s1 += q1b.y * yl1.y; s1 += q1b.z * yl1.z; s1 += q1b.w * yl1.w;
+            s1 += q1.a.x * yl0.x; s1 += q1.a.y * yl0.y; s1 += q1.a.z * yl0.z; s1 += q1.a.w * yl0.w;
+            s1 += q1.b.x * yl1.x; s1 += q1.b.y * yl1.y; s1 += q1.b.z * yl1.z; s1 += q1.b.w * yl1.w;
             p1[s] += s1 * d1;
+            w0 += 8;
+            w1 += 8;
+            x += 256;
         }
     }
     FOR_UNROLL (short i = 0; i < 4; ++i) {
@@ -3387,50 +3397,47 @@ kernel void kernel_dsv4_shared_mid_swiglu_q8_0_bf16out_k160_nr2(
     const uint d0 = (tgpig.x * 4u + (uint)sgitg) * 2u;
     if (d0 >= (uint)args.ne01) return;
     constexpr uint64_t nb01 = 160ull * 34ull;
-    device const block_q8_0 *ag0 = (device const block_q8_0 *)(src0_gate + (uint64_t)d0 * nb01);
-    device const block_q8_0 *ag1 = (device const block_q8_0 *)(src0_gate + (uint64_t)(d0 + 1u) * nb01);
-    device const block_q8_0 *au0 = (device const block_q8_0 *)(src0_up   + (uint64_t)d0 * nb01);
-    device const block_q8_0 *au1 = (device const block_q8_0 *)(src0_up   + (uint64_t)(d0 + 1u) * nb01);
-    device const float *x = (device const float *)src1;
     const short ix = tiisg >> 2, il = tiisg & 3;
+    const short qs_off = il * 8;
+    device const block_q8_0 *ag0 = (device const block_q8_0 *)(src0_gate + (uint64_t)d0 * nb01) + ix;
+    device const block_q8_0 *ag1 = (device const block_q8_0 *)(src0_gate + (uint64_t)(d0 + 1u) * nb01) + ix;
+    device const block_q8_0 *au0 = (device const block_q8_0 *)(src0_up   + (uint64_t)d0 * nb01) + ix;
+    device const block_q8_0 *au1 = (device const block_q8_0 *)(src0_up   + (uint64_t)(d0 + 1u) * nb01) + ix;
+    device const float *x = (device const float *)src1 + (uint)(ix * 32 + il * 8);
     float pg0[4] = {0.f, 0.f, 0.f, 0.f}, pu0[4] = {0.f, 0.f, 0.f, 0.f};
     float pg1[4] = {0.f, 0.f, 0.f, 0.f}, pu1[4] = {0.f, 0.f, 0.f, 0.f};
     for (short k = 0; k < 5; ++k) {
         FOR_UNROLL (short s = 0; s < 4; ++s) {
-            const short ib = (k * 4 + s) * 8 + ix;
-            const uint x_off = (uint)(ib * 32 + il * 8);
-            const float4 yl0 = float4(*(device const packed_float4 *)(x + x_off));
-            const float4 yl1 = float4(*(device const packed_float4 *)(x + x_off + 4u));
+            const float4 yl0 = *(device const float4 *)(x);
+            const float4 yl1 = *(device const float4 *)(x + 4u);
 
-            const packed_char4 g0a = *(device const packed_char4 *)(ag0[ib].qs + il * 8);
-            const packed_char4 g0b = *(device const packed_char4 *)(ag0[ib].qs + il * 8 + 4);
-            const half dg0 = ag0[ib].d;
-            const packed_char4 u0a = *(device const packed_char4 *)(au0[ib].qs + il * 8);
-            const packed_char4 u0b = *(device const packed_char4 *)(au0[ib].qs + il * 8 + 4);
-            const half du0 = au0[ib].d;
+            const ds4_q8_c8 g0 = ds4_q8_load8(ag0->qs + qs_off);
+            const half dg0 = ag0->d;
+            const ds4_q8_c8 u0 = ds4_q8_load8(au0->qs + qs_off);
+            const half du0 = au0->d;
 
             float sg0 = 0.f, su0 = 0.f;
-            sg0 += g0a.x * yl0.x; sg0 += g0a.y * yl0.y; sg0 += g0a.z * yl0.z; sg0 += g0a.w * yl0.w;
-            sg0 += g0b.x * yl1.x; sg0 += g0b.y * yl1.y; sg0 += g0b.z * yl1.z; sg0 += g0b.w * yl1.w;
-            su0 += u0a.x * yl0.x; su0 += u0a.y * yl0.y; su0 += u0a.z * yl0.z; su0 += u0a.w * yl0.w;
-            su0 += u0b.x * yl1.x; su0 += u0b.y * yl1.y; su0 += u0b.z * yl1.z; su0 += u0b.w * yl1.w;
+            sg0 += g0.a.x * yl0.x; sg0 += g0.a.y * yl0.y; sg0 += g0.a.z * yl0.z; sg0 += g0.a.w * yl0.w;
+            sg0 += g0.b.x * yl1.x; sg0 += g0.b.y * yl1.y; sg0 += g0.b.z * yl1.z; sg0 += g0.b.w * yl1.w;
+            su0 += u0.a.x * yl0.x; su0 += u0.a.y * yl0.y; su0 += u0.a.z * yl0.z; su0 += u0.a.w * yl0.w;
+            su0 += u0.b.x * yl1.x; su0 += u0.b.y * yl1.y; su0 += u0.b.z * yl1.z; su0 += u0.b.w * yl1.w;
             pg0[s] += sg0 * dg0;
             pu0[s] += su0 * du0;
 
-            const packed_char4 g1a = *(device const packed_char4 *)(ag1[ib].qs + il * 8);
-            const packed_char4 g1b = *(device const packed_char4 *)(ag1[ib].qs + il * 8 + 4);
-            const half dg1 = ag1[ib].d;
-            const packed_char4 u1a = *(device const packed_char4 *)(au1[ib].qs + il * 8);
-            const packed_char4 u1b = *(device const packed_char4 *)(au1[ib].qs + il * 8 + 4);
-            const half du1 = au1[ib].d;
+            const ds4_q8_c8 g1 = ds4_q8_load8(ag1->qs + qs_off);
+            const half dg1 = ag1->d;
+            const ds4_q8_c8 u1 = ds4_q8_load8(au1->qs + qs_off);
+            const half du1 = au1->d;
 
             float sg1 = 0.f, su1 = 0.f;
-            sg1 += g1a.x * yl0.x; sg1 += g1a.y * yl0.y; sg1 += g1a.z * yl0.z; sg1 += g1a.w * yl0.w;
-            sg1 += g1b.x * yl1.x; sg1 += g1b.y * yl1.y; sg1 += g1b.z * yl1.z; sg1 += g1b.w * yl1.w;
-            su1 += u1a.x * yl0.x; su1 += u1a.y * yl0.y; su1 += u1a.z * yl0.z; su1 += u1a.w * yl0.w;
-            su1 += u1b.x * yl1.x; su1 += u1b.y * yl1.y; su1 += u1b.z * yl1.z; su1 += u1b.w * yl1.w;
+            sg1 += g1.a.x * yl0.x; sg1 += g1.a.y * yl0.y; sg1 += g1.a.z * yl0.z; sg1 += g1.a.w * yl0.w;
+            sg1 += g1.b.x * yl1.x; sg1 += g1.b.y * yl1.y; sg1 += g1.b.z * yl1.z; sg1 += g1.b.w * yl1.w;
+            su1 += u1.a.x * yl0.x; su1 += u1.a.y * yl0.y; su1 += u1.a.z * yl0.z; su1 += u1.a.w * yl0.w;
+            su1 += u1.b.x * yl1.x; su1 += u1.b.y * yl1.y; su1 += u1.b.z * yl1.z; su1 += u1.b.w * yl1.w;
             pg1[s] += sg1 * dg1;
             pu1[s] += su1 * du1;
+
+            ag0 += 8; ag1 += 8; au0 += 8; au1 += 8; x += 256;
         }
     }
     FOR_UNROLL (short i = 0; i < 4; ++i) {

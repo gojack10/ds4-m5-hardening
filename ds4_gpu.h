@@ -606,8 +606,11 @@ int ds4_gpu_stream_prefill_stage_begin(
         uint64_t gate_expert_bytes,
         uint64_t down_expert_bytes);
 int ds4_gpu_stream_prefill_stage_start(const ds4_gpu_stream_expert_table *table);
+int ds4_gpu_stream_prefill_stage_start_masked(const ds4_gpu_stream_expert_table *table,
+                                              const uint8_t *used_mask);
 int ds4_gpu_stream_prefill_stage_join(uint32_t layer);
 void ds4_gpu_stream_prefill_stage_unpin(uint32_t layer);
+int ds4_gpu_stream_prefill_seed_flush(uint32_t layer);
 void ds4_gpu_stream_prefill_stage_release(uint32_t layer);
 void ds4_gpu_stream_prefill_stage_end(void);
 #endif

@@ -236,7 +236,7 @@ static int request_order(const void *a, const void *b) {
 }
 
 #ifdef __APPLE__
-enum { ENGRAM_READERS = 64, ENGRAM_PARALLEL_MIN_ROWS = 8 };
+enum { ENGRAM_READERS = 384, ENGRAM_PARALLEL_MIN_ROWS = 8 };
 #else
 /* Unlike dispatch's shared pool, this path creates threads for each batch. */
 enum { ENGRAM_READERS = 16, ENGRAM_PARALLEL_MIN_ROWS = 256 };
@@ -318,7 +318,101 @@ static void read_batch_part(void *context, size_t part) {
     }
 }
 
-#ifndef __APPLE__
+#ifdef __APPLE__
+/* Persistent I/O pthread pool for high-QD NVMe random reads: unlike
+ * dispatch_apply_f (which caps active workers near physical core count),
+ * dedicated blocking pread threads sustain 64-128 in-flight NVMe reads. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t work_cv;
+    pthread_cond_t done_cv;
+    pthread_t threads[ENGRAM_READERS];
+    size_t n_threads;
+    engram_batch *cur_batch;
+    size_t cur_readers;
+    size_t remaining;
+    uint64_t gen;
+    bool busy;
+} engram_io_pool;
+
+static engram_io_pool g_engram_io_pool = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .work_cv = PTHREAD_COND_INITIALIZER,
+    .done_cv = PTHREAD_COND_INITIALIZER,
+};
+
+typedef struct {
+    size_t index;
+} engram_io_worker_arg;
+
+static engram_io_worker_arg g_engram_io_args[ENGRAM_READERS];
+
+static void *engram_io_worker_main(void *arg) {
+    const size_t idx = ((engram_io_worker_arg *)arg)->index;
+    uint64_t seen = 0;
+    pthread_mutex_lock(&g_engram_io_pool.mu);
+    for (;;) {
+        while (g_engram_io_pool.gen == seen) {
+            pthread_cond_wait(&g_engram_io_pool.work_cv, &g_engram_io_pool.mu);
+        }
+        seen = g_engram_io_pool.gen;
+        engram_batch *batch = g_engram_io_pool.cur_batch;
+        const size_t readers = g_engram_io_pool.cur_readers;
+        pthread_mutex_unlock(&g_engram_io_pool.mu);
+
+        if (batch && idx < readers) {
+            read_batch_part(batch, idx);
+        }
+
+        pthread_mutex_lock(&g_engram_io_pool.mu);
+        if (idx < readers && --g_engram_io_pool.remaining == 0) {
+            pthread_cond_signal(&g_engram_io_pool.done_cv);
+        }
+    }
+    return NULL;
+}
+
+static bool engram_io_pool_run(engram_batch *batch, size_t readers) {
+    if (readers > ENGRAM_READERS) readers = ENGRAM_READERS;
+    pthread_mutex_lock(&g_engram_io_pool.mu);
+    while (g_engram_io_pool.busy) {
+        pthread_cond_wait(&g_engram_io_pool.done_cv, &g_engram_io_pool.mu);
+    }
+    pthread_attr_t attr;
+    const bool have_attr = (pthread_attr_init(&attr) == 0);
+    if (have_attr) (void)pthread_attr_setstacksize(&attr, 256u * 1024u);
+    while (g_engram_io_pool.n_threads < readers) {
+        const size_t i = g_engram_io_pool.n_threads;
+        g_engram_io_args[i].index = i;
+        if (pthread_create(&g_engram_io_pool.threads[i], have_attr ? &attr : NULL,
+                           engram_io_worker_main, &g_engram_io_args[i]) != 0) {
+            break;
+        }
+        g_engram_io_pool.n_threads++;
+    }
+    if (have_attr) pthread_attr_destroy(&attr);
+    if (g_engram_io_pool.n_threads < 2) {
+        pthread_mutex_unlock(&g_engram_io_pool.mu);
+        return false;
+    }
+    if (readers > g_engram_io_pool.n_threads) readers = g_engram_io_pool.n_threads;
+    batch->readers = readers;
+    g_engram_io_pool.busy = true;
+    g_engram_io_pool.cur_batch = batch;
+    g_engram_io_pool.cur_readers = readers;
+    g_engram_io_pool.remaining = readers;
+    g_engram_io_pool.gen++;
+    pthread_cond_broadcast(&g_engram_io_pool.work_cv);
+    while (g_engram_io_pool.remaining > 0) {
+        pthread_cond_wait(&g_engram_io_pool.done_cv, &g_engram_io_pool.mu);
+    }
+    g_engram_io_pool.cur_batch = NULL;
+    g_engram_io_pool.busy = false;
+    pthread_cond_broadcast(&g_engram_io_pool.done_cv);
+    pthread_mutex_unlock(&g_engram_io_pool.mu);
+    return true;
+}
+#else
 typedef struct {
     engram_batch *batch;
     size_t part;
@@ -380,8 +474,21 @@ bool ds4_engram_read_batch(const ds4_engram_table *t, const uint32_t *rows,
         if (count >= ENGRAM_PARALLEL_MIN_ROWS) {
             batch.readers = count < max_readers ? count : max_readers;
 #ifdef __APPLE__
-            dispatch_apply_f(batch.readers,
-                dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &batch, read_batch_part);
+            if (count >= 256u) {
+                const size_t n_chunks = (count + chunk - 1u) / chunk;
+                size_t nr = batch.readers < n_chunks ? batch.readers : n_chunks;
+                if (nr < 2u || !engram_io_pool_run(&batch, nr)) {
+                    const size_t gcd_r = batch.readers > 64u ? 64u : batch.readers;
+                    batch.readers = gcd_r;
+                    dispatch_apply_f(gcd_r,
+                        dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &batch, read_batch_part);
+                }
+            } else {
+                const size_t gcd_r = batch.readers > 64u ? 64u : batch.readers;
+                batch.readers = gcd_r;
+                dispatch_apply_f(gcd_r,
+                    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &batch, read_batch_part);
+            }
 #else
             pthread_t threads[ENGRAM_READERS - 1];
             engram_reader readers[ENGRAM_READERS - 1];
@@ -625,7 +732,7 @@ bool ds4_engram_read_batch_finish(ds4_engram_prefetch *p) {
     return ok;
 }
 
-enum { TOKEN_READERS = 12 };
+enum { TOKEN_READERS = 24 };
 
 typedef struct {
     pthread_t thread;

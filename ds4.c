@@ -43701,9 +43701,10 @@ static bool ds41_router_batch(ds41_gpu_graph *g, const ds4_model *m,
 
 /* Without shared_down the shared expert's down projection waits for
  * ds41_moe_expand_batch, which folds it into the expand. */
-static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
-                           const ds4_layer_weights *l, uint32_t il, uint32_t count,
-                           bool shared_owner, bool shared_down, bool force_resident) {
+static bool ds41_moe_batch_impl(ds41_gpu_graph *g, const ds4_model *m,
+                                const ds4_layer_weights *l, uint32_t il, uint32_t count,
+                                bool shared_owner, bool shared_down, bool force_resident,
+                                bool demand_stage) {
     ds41_prefill_row *b = &g->batch;
     const uint64_t gate_row = routed_expert_row_bytes(l->ffn_gate_exps);
     const uint64_t down_row = routed_expert_row_bytes(l->ffn_down_exps);
@@ -43719,10 +43720,30 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
             m->map, m->size, l->ffn_exp_probs_b->abs_offset, DS4_N_EXPERT, DS4_N_EXPERT_USED,
             DS4_EXPERT_WEIGHT_SCALE, count);
 #endif
-    return (routed ||
-        (ds41_router_batch(g, m, l, count) &&
-         ds41_route_batch(g, m, l, count))) &&
-        ((shared_owner && !balance_shared && g->tp_rank != (il & 1u)) ||
+    if (!(routed || (ds41_router_batch(g, m, l, count) && ds41_route_batch(g, m, l, count))))
+        return false;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (demand_stage) {
+        if (!ds4_gpu_end_commands()) return false;
+        const int32_t *sel = ds4_gpu_tensor_contents(b->selected);
+        if (!sel) return false;
+        uint8_t used_mask[DS4_MAX_EXPERT] = {0};
+        const size_t total_picks = (size_t)count * DS4_N_EXPERT_USED;
+        for (size_t p = 0; p < total_picks; p++) {
+            const int32_t id = sel[p];
+            if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) return false;
+            used_mask[(uint32_t)id] = 1u;
+        }
+        const ds4_gpu_stream_expert_table table = graph_stream_expert_table_make(
+            m, l, il, gate_row * DS4_N_FF_EXP, down_row * DS4_N_EMBD);
+        if (!ds4_gpu_stream_prefill_stage_start_masked(&table, used_mask)) return false;
+        if (!ds4_gpu_begin_commands()) return false;
+    }
+#else
+    (void)demand_stage;
+#endif
+    const bool shared_ok =
+        (shared_owner && !balance_shared && g->tp_rank != (il & 1u)) ||
         (((count <= DS4_TP_BATCH_MAX_ROWS &&
            l->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 && l->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
            ds4_gpu_dsv41_shared_swiglu(b->shared_mid, b->shared_gate, b->shared_up, m->map, m->size,
@@ -43734,7 +43755,15 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
                count * DS4_N_FF_EXP, DS4_SWIGLU_CLAMP_EXP, 1.0f) &&
            ds4_gpu_dsv41_quantize(b->shared_mid, DS4_N_FF_EXP, count, DS4_V41_BF16))) &&
          (!shared_down ||
-          ds41_shared_down_batch(b, m, l, count)))) &&
+          ds41_shared_down_batch(b, m, l, count)));
+    if (!shared_ok) return false;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (demand_stage) {
+        if (!ds4_gpu_flush_commands()) return false;
+        if (!ds4_gpu_stream_prefill_stage_join(il)) return false;
+    }
+#endif
+    return
 #if !defined(__APPLE__) && !defined(DS4_ROCM_BUILD)
         (!balance_shared || ds4_gpu_dsv41_shared_mask(b->shared, b->selected,
             DS4_N_EMBD, count, DS4_N_EXPERT, DS4_N_EXPERT_USED, g->tp_rank, il & 1u)) &&
@@ -43760,6 +43789,12 @@ static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
         (!shared_owner || (!balance_shared && g->tp_rank != (il & 1u)) ||
             ds4_gpu_add_tensor(b->routed, b->routed, b->shared, count * DS4_N_EMBD)) &&
         ds41_sum_partial_batch(g, b->routed, il, DS4_TP_GATE_FFN, count);
+}
+
+static bool ds41_moe_batch(ds41_gpu_graph *g, const ds4_model *m,
+                           const ds4_layer_weights *l, uint32_t il, uint32_t count,
+                           bool shared_owner, bool shared_down, bool force_resident) {
+    return ds41_moe_batch_impl(g, m, l, il, count, shared_owner, shared_down, force_resident, false);
 }
 
 /* The MoE tail of a few rows: the pending shared down projection joins the
@@ -44033,15 +44068,19 @@ static DS4_MAYBE_UNUSED bool ds41_graph_step(ds41_gpu_graph *g, const ds4_model 
  * scores accumulated across all chunks of the layer, avoiding a second disk pass. */
 static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
                              const ds4_layer_weights *l, uint32_t il,
-                             const uint32_t *layer_freq, uint32_t layer_weight_total) {
+                             const uint32_t *layer_freq, uint32_t layer_weight_total,
+                             bool async_stage) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     if (!g->streaming || getenv("DS4_METAL_DISABLE_STREAMING_PREFILL_CACHE_SEED")) return true;
     if (!layer_freq || layer_weight_total == 0) return true;
     uint32_t scores[DS4_MAX_EXPERT] = {0};
+    uint64_t freq_sum = 0;
+    for (uint32_t e = 0; e < DS4_N_EXPERT; e++) freq_sum += layer_freq[e];
+    if (freq_sum == 0) return true;
+    const uint64_t norm_target = (uint64_t)DS4_N_EXPERT_USED * 4096ull;
     for (uint32_t e = 0; e < DS4_N_EXPERT; e++) {
         if (layer_freq[e] == 0) continue;
-        uint64_t sc = ((uint64_t)layer_freq[e] * 4096ull + layer_weight_total / 2u) /
-                      (uint64_t)layer_weight_total;
+        uint64_t sc = ((uint64_t)layer_freq[e] * norm_target + freq_sum / 2ull) / freq_sum;
         if (sc == 0) sc = 1;
         if (sc > 4096ull) sc = 4096ull;
         scores[e] = (uint32_t)sc;
@@ -44056,10 +44095,12 @@ static bool ds41_prefill_seed(ds41_gpu_graph *g, const ds4_model *m,
         routed_expert_row_bytes(l->ffn_down_exps) * DS4_N_EMBD);
     if (!ds4_gpu_begin_commands()) return false;
     const bool ok = ds4_gpu_stream_expert_cache_seed_experts_gpu_copy(&table, experts, priority, n) != 0;
-    const bool ended = ds4_gpu_end_commands() != 0;
+    const bool ended = (async_stage && ok)
+        ? (ds4_gpu_stream_prefill_seed_flush(il) != 0)
+        : (ds4_gpu_end_commands() != 0);
     return ended && ok;
 #else
-    (void)g; (void)m; (void)l; (void)il; (void)layer_freq; (void)layer_weight_total;
+    (void)g; (void)m; (void)l; (void)il; (void)layer_freq; (void)layer_weight_total; (void)async_stage;
     return true;
 #endif
 }
@@ -44303,15 +44344,18 @@ typedef struct {
     const ds4_engram_table *table;
     const uint32_t *ids;
     float *out;
-    uint32_t count, ready;
+    uint32_t count, ready, table_idx;
     bool active, ok, cancel, done;
 } ds41_engram_prefetch;
 
 static void *ds41_engram_prefetch_read(void *arg) {
     ds41_engram_prefetch *p = arg;
     p->ok = true;
-    for (uint32_t off = 0; off < p->count; off += 2048u) {
-        const uint32_t count = p->count - off < 2048u ? p->count - off : 2048u;
+    /* Table 1 starts at layer 2 (12 layers ahead of layer 14), so reading up to
+     * 4096 tokens in one sorted batch maximizes deduplication and coalescing. */
+    const uint32_t step = p->table_idx == 1u ? 4096u : 2048u;
+    for (uint32_t off = 0; off < p->count; off += step) {
+        const uint32_t count = p->count - off < step ? p->count - off : step;
         if (__atomic_load_n(&p->cancel, __ATOMIC_RELAXED) ||
             !ds4_engram_read_batch(p->table, p->ids + (size_t)off * 2u * DS4_ENGRAM_COLS,
                 count, 2u * DS4_ENGRAM_COLS,
@@ -44349,10 +44393,10 @@ static bool ds41_engram_prefetch_join(ds41_engram_prefetch *p, bool cancel) {
 
 static bool ds41_engram_prefetch_start(ds41_engram_prefetch *p, ds41_gpu_graph *g,
                                       uint32_t table, uint32_t count) {
-    *p = (ds41_engram_prefetch){.table = &g->table[table], .count = count,
+    *p = (ds41_engram_prefetch){.table = &g->table[table], .count = count, .table_idx = table,
         .ids = g->prefill_ids[0][table], .out = ds4_gpu_tensor_contents(g->engram_prefetch)};
-    if (!p->out || pthread_create(&p->thread, NULL, ds41_engram_prefetch_read, p))
-        return false;
+    if (!p->out) return false;
+    if (pthread_create(&p->thread, NULL, ds41_engram_prefetch_read, p)) return false;
     p->active = true;
     return true;
 }
@@ -44446,7 +44490,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
      * decode cache from it before advancing to the next layer. */
     row.streaming = false;
     ds41_engram_prefetch engram_prefetch = {0};
-    const bool overlap_engram = total_count >= 1024u &&
+    const bool overlap_engram = total_count >= 256u &&
         !getenv("DS4_METAL_DISABLE_V41_ENGRAM_PREFETCH") &&
         !getenv("DS4_METAL_DISABLE_V41_BATCH_ENGRAM");
     const bool pipeline_engram = overlap_engram &&
@@ -44454,6 +44498,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
     bool engram_prefetched = overlap_engram &&
         ds41_engram_prefetch_start(&engram_prefetch, g, 0, total_count);
     bool cache_sweep = false;
+    bool demand_stage = false;
     const uint32_t end_layer = encoder_only ? 20u : DS4_N_LAYER;
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
     if (g->streaming && !g->encoder_resident && !g->quality && g->tp_world == 1 &&
@@ -44478,12 +44523,20 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
             else if (g_eb != gate_eb || d_eb != down_eb) { uniform = false; break; }
         }
         if (uniform && ds4_gpu_stream_prefill_stage_begin(end_layer, DS4_N_EXPERT, gate_eb, down_eb)) {
-            const ds4_gpu_stream_expert_table t0 = graph_stream_expert_table_make(
-                m, &w->layer[0], 0, gate_eb, down_eb);
-            if (ds4_gpu_stream_prefill_stage_start(&t0)) {
+            /* Medium single-chunk prefills (<=1024 tokens) touch only ~50% of experts and
+             * are heavily SSD-bound: route first and read only actually-selected uncached
+             * experts while overlapping shared FFN on the GPU. */
+            if (!wide && !decoder_suffix && total_count <= encoder_chunk && total_count <= 1024u) {
                 cache_sweep = true;
+                demand_stage = true;
             } else {
-                ds4_gpu_stream_prefill_stage_end();
+                const ds4_gpu_stream_expert_table t0 = graph_stream_expert_table_make(
+                    m, &w->layer[0], 0, gate_eb, down_eb);
+                if (ds4_gpu_stream_prefill_stage_start(&t0)) {
+                    cache_sweep = true;
+                } else {
+                    ds4_gpu_stream_prefill_stage_end();
+                }
             }
         }
     }
@@ -44511,13 +44564,15 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
         if (g->streaming) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
             if (cache_sweep) {
-                ok = ds4_gpu_stream_prefill_stage_join(il) != 0;
-                if (ok && il + 1u < end_layer) {
-                    const ds4_gpu_stream_expert_table next_table =
-                        graph_stream_expert_table_make(m, &w->layer[il + 1u], il + 1u,
-                            routed_expert_row_bytes(w->layer[il + 1u].ffn_gate_exps) * DS4_N_FF_EXP,
-                            routed_expert_row_bytes(w->layer[il + 1u].ffn_down_exps) * DS4_N_EMBD);
-                    ok = ds4_gpu_stream_prefill_stage_start(&next_table) != 0;
+                if (!demand_stage) {
+                    ok = ds4_gpu_stream_prefill_stage_join(il) != 0;
+                    if (ok && il + 1u < end_layer) {
+                        const ds4_gpu_stream_expert_table next_table =
+                            graph_stream_expert_table_make(m, &w->layer[il + 1u], il + 1u,
+                                routed_expert_row_bytes(w->layer[il + 1u].ffn_gate_exps) * DS4_N_FF_EXP,
+                                routed_expert_row_bytes(w->layer[il + 1u].ffn_down_exps) * DS4_N_EMBD);
+                        ok = ds4_gpu_stream_prefill_stage_start(&next_table) != 0;
+                    }
                 }
             } else
 #endif
@@ -44766,7 +44821,8 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 }
             }
             if (ok && batch_moe) {
-                ok = ds41_moe_batch(g, m, &w->layer[il], il, count, false, true, !g->verify_prefix);
+                ok = ds41_moe_batch_impl(g, m, &w->layer[il], il, count, false, true,
+                                         !g->verify_prefix, demand_stage);
                 DS41_STAGE("shared/routed ffn");
                 if (ok && batch_hc) {
                     ok = ds4_gpu_add_tensor(active.block, active.routed, active.shared, count * DS4_N_EMBD) &&
@@ -44820,16 +44876,47 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 if (!selected) {
                     ok = false;
                 } else {
+                    /* Mild exponential recency (7:1 max, tau=256) + bounded quadratic
+                     * near-miss soft router credit (alpha=0.30, delta=0.06), normalized
+                     * across layers by freq_sum in ds41_prefill_seed. */
+                    const float *probs_all = ds4_gpu_tensor_contents(g->batch.route_probs);
+                    const ds4_tensor *bias_t = w->layer[il].ffn_exp_probs_b;
+                    const float *bias_f = (probs_all && bias_t && !g->image_count &&
+                        bias_t->abs_offset + (uint64_t)DS4_N_EXPERT * sizeof(float) <= m->size)
+                        ? (const float *)((const uint8_t *)m->map + bias_t->abs_offset) : NULL;
+                    const uint32_t scale16 = bias_f ? 16u : 1u;
+                    const float soft_delta = 0.06f;
+                    const float inv_delta = 1.0f / soft_delta;
+                    const float soft_alpha = 0.30f;
                     for (uint32_t t = 0; t < count; t++) {
                         const uint32_t rem = total_count - (off + t);
-                        const uint32_t w_tok = rem <= 32u ? 3u : (rem <= 128u ? 2u : 1u);
-                        layer_weight_total += w_tok;
+                        const uint32_t w_tok = 1u + (uint32_t)(6.0f * expf(-(float)rem / 256.0f) + 0.5f);
+                        const uint32_t w_hard = w_tok * scale16;
+                        layer_weight_total += w_hard;
+                        float s_min = 1e30f;
+                        const float *p_row = bias_f ? (probs_all + (size_t)t * DS4_N_EXPERT) : NULL;
                         for (uint32_t j = 0; j < DS4_N_EXPERT_USED; j++) {
                             const int32_t id = selected[t * DS4_N_EXPERT_USED + j];
                             if (id < 0 || (uint32_t)id >= DS4_N_EXPERT) { ok = false; break; }
-                            layer_freq[(uint32_t)id] += w_tok;
+                            layer_freq[(uint32_t)id] += w_hard;
+                            if (p_row) {
+                                const float sc = p_row[(uint32_t)id] + bias_f[(uint32_t)id];
+                                if (sc < s_min) s_min = sc;
+                            }
                         }
                         if (!ok) break;
+                        if (p_row && rem <= 1024u) {
+                            const float cut = s_min - soft_delta;
+                            const float w_soft = (float)w_hard * soft_alpha;
+                            for (uint32_t e = 0; e < DS4_N_EXPERT; e++) {
+                                const float sc = p_row[e] + bias_f[e];
+                                if (sc > cut && sc < s_min) {
+                                    const float u = (sc - cut) * inv_delta;
+                                    const uint32_t credit = (uint32_t)(w_soft * u * u + 0.5f);
+                                    if (credit) layer_freq[e] += credit;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -44839,7 +44926,7 @@ static bool ds41_graph_prefill_sweep(ds41_gpu_graph *g, const ds4_model *m,
                 ds4_gpu_stream_prefill_stage_unpin(il);
 #endif
             if (ok && !encoder_only && off + count == total_count)
-                ok = ds41_prefill_seed(g, m, &w->layer[il], il, layer_freq, layer_weight_total);
+                ok = ds41_prefill_seed(g, m, &w->layer[il], il, layer_freq, layer_weight_total, cache_sweep);
             if (engram_prefetched && ds41_engram_layer(il) && off + count == total_count &&
                 !ds41_engram_prefetch_join(&engram_prefetch, !ok)) ok = false;
             const uint64_t ns_seed = want_layer_timing ? ds4_profile_now() : 0;
