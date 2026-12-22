@@ -16678,6 +16678,12 @@ static void generate_job(server *s, server_slot *slot, job *j) {
     slot->committed_chat[0] = '\0';
     ds4_profile_request_begin(j->req.request_id);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    /* Stop and drain any background SSD expert warmers before job_complete()
+     * hands control back to dequeue() -> ds4_terminal_poll(), which treats
+     * pending warmer work as an unclean terminal close. */
+    ds4_gpu_drain_bg_warm();
+#endif
     ds4_profile_request_end();
     ds4_session_set_cancel(slot->session, NULL, NULL);
     if (getenv("DS4_FREEZE_DIR")) ds4_session_set_freeze_request(slot->session, NULL);

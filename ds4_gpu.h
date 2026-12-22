@@ -260,6 +260,9 @@ int ds4_gpu_terminal_release(uint64_t ticket);
  * completed and none can be submitted, so CPU reads of shared tensors are
  * final without a synchronize (which would submit and poison the receipt). */
 int ds4_gpu_terminal_drained(void);
+/* Stop and drain any background SSD expert warmer threads without submitting
+ * Metal work. Safe even after a cancelled-held terminal retirement. */
+void ds4_gpu_drain_bg_warm(void);
 /* Atomic retained-pause -> irreversible cancelled hold. Never opens admission. */
 int ds4_gpu_freeze_retire(uint64_t ticket);
 int ds4_gpu_freeze_retired_status(uint64_t ticket, ds4_terminal_receipt *receipt);

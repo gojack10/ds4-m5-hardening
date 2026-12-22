@@ -12616,7 +12616,11 @@ static int ds4_gpu_flash_attn_stage_profile_boundary(
 
 int ds4_gpu_synchronize(void) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
-    if (g_batch_cb) return ds4_gpu_end_commands();
+    if (g_batch_cb) {
+        int ok = ds4_gpu_end_commands();
+        ds4_bg_warm_stop_and_drain();
+        return ok;
+    }
     ds4_bg_warm_stop_and_drain();
     ds4_gpu_parallel_ffn_reset_state(YES);
     if ([g_pending_cbs count] != 0) {
@@ -12772,6 +12776,10 @@ int ds4_gpu_terminal_release(uint64_t ticket) {
     }
     pthread_mutex_unlock(&g_freeze_mu);
     return ok;
+}
+
+void ds4_gpu_drain_bg_warm(void) {
+    ds4_bg_warm_stop_and_drain();
 }
 
 void ds4_gpu_cleanup(void) {
@@ -19914,9 +19922,11 @@ static void ds4_bg_warm_stop_and_drain(void) {
     g_spec_tail = 0;
     if (++g_spec_gen == 0u) {
         memset(g_spec_seen_gen, 0, sizeof(g_spec_seen_gen));
+        memset(g_spec_r8_gen, 0, sizeof(g_spec_r8_gen));
         g_spec_gen = 1u;
     }
-    if (!g_bg_warm_armed && !g_bg_warm_active && g_bg_warm_inflight_slots == 0u) {
+    if (!g_bg_warm_armed && !g_bg_warm_active && g_bg_warm_inflight_slots == 0u &&
+        __atomic_load_n(&g_bg_warm_active_workers, __ATOMIC_ACQUIRE) == 0u) {
         return;
     }
     __atomic_store_n(&g_bg_warm_stop, 1, __ATOMIC_RELEASE);
