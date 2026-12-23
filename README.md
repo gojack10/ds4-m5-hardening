@@ -2,7 +2,15 @@
   <img src="logo.svg" alt="DwarfStar logo" width="220">
 </p>
 
-> **Fork branch:** production hardening for resident GLM 5.3 Flash on Apple M5 Max. See [FORK.md](FORK.md) for the patch stack, deployment profile, verification, and upstream contribution plan.
+> **This is a fork of [antirez/ds4](https://github.com/antirez/ds4) - currently 160 commits ahead of commit `b3f5018`. It has been optimized with Apple's new M5 Max hardware in mind, and specifically for the DeepSeek V4.1 Flash model using Apple's Metal graphics.**
+>
+> Much of the work has been done by AI agents, and those commits (starting `ff:`) are the result of a loop where different agents tried various changes to the Metal based DeepSeek V4.1 Flash Q2 inference, and accepted the ones that produced the same result (bit for bit) across 196 reference rows, and also reduced benchmark time per turn. The first campaign brought that time from 35.98 seconds per turn to 21.94 seconds (checkpoint `1017`, a 39% saving). Later campaigns brought it down further, from 35.13 down to 20.08 seconds (checkpoint `1214`, about 42.8%). The latter number corresponds to 428.7 tokens per second for the prefill part and 38.54 tokens per second for the decode part.
+>
+> There's also been some work to make things work well on M5 Max, such as streaming the various expert networks over SSD rather than keeping them in the OS file cache, and even allowing for borrowing 7 or 8 GiB of space for the decode cache. There's also been work allowing the various expert networks to be loaded into the GPU while inference is proceeding on others, and saving KV state from multimodal inputs to disk, and various other Metal optimizations (such as steering). Also, some of the lessons learned from GLM 5.3 Flash have been applied. The new `ds4-harness` is used to collect statistics and perform other useful tasks.
+>
+> See [FORK.md](FORK.md) for the full patch stack, campaign breakdown, and measurement limits. Everything below is the upstream `antirez/ds4` README.
+
+---
 
 **DwarfStar** aims to be the best way to run a few excellent large
 language models on consumer hardware (that is, hardware that people
